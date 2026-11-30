@@ -705,15 +705,18 @@ def assess_first_use_ux(
             can_save_checkpoint=False,
         )
 
-    parsed_progress = (
-        _parse_subtopic_progress(progress_document) if progress_document is not None else None
-    )
-    effective_host = host if host is not None else (result.host if result is not None else None)
-    can_save = _host_can_save_checkpoint(effective_host)
     unknown_checkpoint = (
         checkpoint_result if checkpoint_result is not None
         and checkpoint_result.status == "outcome_unknown" else None
     )
+    # A separate cached Progress is not evidence for this attempt and must
+    # not prevent reporting the result of its authorized readback.
+    parsed_progress = (
+        _parse_subtopic_progress(progress_document)
+        if unknown_checkpoint is None and progress_document is not None else None
+    )
+    effective_host = host if host is not None else (result.host if result is not None else None)
+    can_save = _host_can_save_checkpoint(effective_host)
 
     if result is not None:
         setup_preparation_recorded = bool(result.setup_preparation_recorded)

@@ -167,6 +167,28 @@ class CheckpointUnknownReadbackTests(unittest.TestCase):
                     self.assertEqual("established", ux.starter_setup_state)
                     self.assertIs(visible, result.version_token is not None)
 
+    def test_invalid_cached_progress_cannot_mask_the_current_checkpoint(self):
+        malformed_priors = (
+            "resume: [",
+            {"document_type": "subtopic_progress", "revision": 0},
+        )
+        denied = {"ok": False, "error": {"code": "guard_rejected", "retryable": False}}
+        for prior in malformed_priors:
+            for active in (False, True):
+                for read, visible in ((observed(), True), (denied, False)):
+                    with self.subTest(prior=prior, explicit_active=active, readable=visible):
+                        result, ux = self.attempt(read, prior=prior, active=active)
+                        self.assert_unknown(result, ux, visible=visible)
+                        self.assertEqual("established", ux.starter_setup_state)
+                        self.assertIs(visible, result.version_token is not None)
+
+    def test_invalid_progress_still_raises_when_assessing_history_alone(self):
+        for prior in ("resume: [", {"document_type": "subtopic_progress", "revision": 0}):
+            with self.subTest(prior=prior):
+                with self.assertRaises(first_use.FirstUseRejected) as rejected:
+                    first_use.assess_first_use_ux(progress_document=prior)
+                self.assertEqual("invalid_progress_document", rejected.exception.code)
+
     def test_acknowledged_checkpoint_and_history_without_attempt_keep_their_meaning(self):
         older = progress(revision=4)
         starter = progress(
