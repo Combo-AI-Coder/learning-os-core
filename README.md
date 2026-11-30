@@ -94,8 +94,10 @@ limit. Linux validation has a 15-minute limit.
 
 A branch without a PR has no automatic hosted validation. Before proposing
 integration, run the Core validator and full unit suite locally, then open or
-update a mergeable Draft PR for dual-platform CI. GitHub does not run
-`pull_request` workflows while a PR has merge conflicts.
+update a mergeable Draft PR for dual-platform CI. The narrowly scoped evidence
+route in [AGENTS.md](AGENTS.md) for the exact Core #34 candidate does not waive
+full verification or change its placement before a mergeable Draft. GitHub does
+not run `pull_request` workflows while a PR has merge conflicts.
 
 The source-contract tests in `tests/test_ci_workflow.py` guard the trigger mapping
 and workflow structure.
