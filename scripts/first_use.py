@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -33,9 +33,11 @@ from scripts.runtime_adapter import (
 )
 from scripts.runtime_broker import (
     CANDIDATE_YAML_MAX_BYTES, RuntimeSessionBroker,
-    _compute_bounded_write_policy_fingerprint, _run_pinned_core_validator,
+    _compute_bounded_write_policy_fingerprint, _relative_path, _run_pinned_core_validator,
 )
 from scripts.validate_learning_os import (
+    instance_expected_types,
+    instance_path_identity_mismatches,
     instance_write_policy_fingerprint,
     validate_deployment_contract_document,
 )
@@ -783,6 +785,98 @@ def assess_first_use_ux(
         starter_setup_state=starter_setup_state,
         learning_position_state=learning_position_state,
         can_save_checkpoint=can_save,
+    )
+
+
+@dataclass(frozen=True)
+class CheckpointAttemptUx:
+    """Current display state, raw attempt result, and separately labeled cache."""
+
+    checkpoint_result: CheckpointSaveResult
+    current_attempt_state: str
+    assessment: FirstUseUxState | None
+    cached_learning_position_state: str | None = None
+    cached_progress_path: str | None = None
+    history_error_code: str | None = None
+
+
+def save_and_assess_learning_checkpoint(
+    host: ReferenceLearningHost | None,
+    *,
+    progress_path: str,
+    checkpoint: dict[str, object],
+    expected_version_token: str,
+    setup: FirstUseResult | None = None,
+    progress_document: Mapping[str, Any] | str | None = None,
+) -> CheckpointAttemptUx:
+    """Assess this save call without accepting a previously returned checkpoint result."""
+    if setup is not None and (type(setup) is not FirstUseResult or setup.host is not host):
+        raise FirstUseRejected("invalid_state")
+
+    current = save_and_verify_learning_checkpoint(
+        host, progress_path=progress_path, checkpoint=checkpoint,
+        expected_version_token=expected_version_token,
+    )
+    verified_result = current.status in {"saved_verified", "already_saved_verified"}
+    confirmed_here = (
+        verified_result and current.saved is True and current.verified is True
+        and current.can_save_checkpoint is True and current.progress_path == progress_path
+        and type(current.version_token) is str and bool(current.version_token)
+        and (setup is None or (setup.starter_setup_state == "established"
+                               and setup.status != "outcome_unknown"))
+    )
+    if confirmed_here:
+        # Use the producer's existing post-read capability check; refreshing
+        # again just to compose the UX would add another provider access.
+        return CheckpointAttemptUx(current, current.status, FirstUseUxState(
+            phase="checkpoint_saved_verified",
+            setup_preparation_recorded=bool(setup is not None and setup.setup_preparation_recorded),
+            starter_setup_state="established",
+            learning_position_state="saved_verified",
+            can_save_checkpoint=current.can_save_checkpoint,
+        ))
+    attempt_state = "unverified" if verified_result else current.status
+    cached_state = cached_path = history_error = None
+    if current.status != "outcome_unknown" and progress_document is not None:
+        try:
+            cached_progress = _parse_subtopic_progress(progress_document)
+        except FirstUseRejected as exc:
+            if exc.code != "invalid_progress_document":
+                raise
+            return CheckpointAttemptUx(current, attempt_state, None, history_error_code=exc.code)
+        try:
+            requested_cache_path = _relative_path(progress_path, "cached Progress path")
+        except ResolutionError:
+            requested_cache_path = None
+        if (requested_cache_path is None or "\x00" in requested_cache_path
+                or current.progress_path != requested_cache_path
+                or instance_expected_types(requested_cache_path) != ("subtopic_progress",)
+                or instance_path_identity_mismatches(requested_cache_path, cached_progress, "subtopic_progress")):
+            # A valid document from another subject is not history for this request.
+            history_error = "cached_progress_subject_mismatch"
+        else:
+            cached_path = requested_cache_path
+            cached_state = (
+                "cached_position_present" if has_saved_learning_position(cached_progress)
+                else "cached_starter_only"
+            )
+
+    # The legacy reducer may describe history as saved. Do not feed that
+    # history into the current operation assessment.
+    assessment = assess_first_use_ux(setup, host=host, checkpoint_result=current)
+    if (assessment.learning_position_state == "saved_verified"
+            or assessment.phase == "checkpoint_saved_verified"):
+        # Even a positive raw receipt is not a current UX confirmation if
+        # the stricter same-call readback and capability check did not pass.
+        assessment = replace(
+            assessment, learning_position_state="unknown",
+            phase="outcome_unknown" if assessment.phase == "outcome_unknown" else "checkpoint_unverified",
+        )
+    elif attempt_state == "conflict" and assessment.phase != "outcome_unknown":
+        assessment = replace(assessment, phase="checkpoint_conflict", learning_position_state="unknown")
+    return CheckpointAttemptUx(
+        current, attempt_state, assessment, cached_learning_position_state=cached_state,
+        cached_progress_path=cached_path, history_error_code=history_error,
     )
 
 

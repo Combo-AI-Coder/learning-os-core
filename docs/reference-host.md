@@ -231,6 +231,26 @@ readback to verify a checkpoint. Result labels such as `already_applied` and
 `delivery_pending` do not imply checkpoint writability without a live writable
 Host or require recreating setup. Declining setup allows teaching to continue.
 
+When saving and presenting the result together, use
+`save_and_assess_learning_checkpoint` in place of the two separate calls. It
+assesses the attempt made by that call on the same bound Host, does not accept
+a prior save result, and ignores a cached older Progress only after the
+current position is verified and the existing capability checks still pass.
+Use `current_attempt_state` and `assessment` to present what this attempt
+established. The raw `checkpoint_result` is returned separately, and a failed
+or unverified attempt cannot take credit for an older position. Show a supplied
+cache only as `cached_learning_position_state` together with its
+`cached_progress_path`: both canonical Topic and Subtopic must match the
+requested Progress path. A path containing NUL is not a Git path. Missing or
+mismatching identities or an invalid path yield the separate
+`cached_progress_subject_mismatch` history warning, without showing the wrong
+position or altering the current assessment. This lexical check does not
+promise a Windows checkout, validate provider-specific materialization, or
+establish freshness, repository ownership, or this attempt's success. A
+historical validation error does not discard the raw attempt result or make it
+safe to retry.
+The separate `assess_first_use_ux` retains its original history validation.
+
 If the checkpoint write acknowledgement was lost (`write_outcome_unknown`),
 the helper makes one authorized read of the same bound Progress path, not a
 second write. An exact matching non-starter position is reported separately as
