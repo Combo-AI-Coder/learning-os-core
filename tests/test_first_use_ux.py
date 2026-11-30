@@ -373,7 +373,14 @@ class FirstUseUxContractTests(unittest.TestCase):
                 self.assertFalse(saved.retryable)
                 self.assertEqual(status, saved.status)
                 self.assertEqual(code, saved.error_code)
-                invoke.assert_called_once_with({"operation": "save_learning_checkpoint", "arguments": request})
+                attempts = [mock.call({"operation": "save_learning_checkpoint", "arguments": request})]
+                if status == "outcome_unknown":
+                    attempts.append(mock.call({
+                        "operation": "read_learning_context",
+                        "arguments": {"required_paths": [CHECKPOINT_PATH]},
+                    }))
+                self.assertEqual(attempts, invoke.call_args_list)
+                self.assertFalse(saved.resume_position_observed)
                 ux = assess_first_use_ux(host=host, checkpoint_result=saved)
                 self.assertFalse(ux.auto_overwrite_allowed)
                 if status == "outcome_unknown":

@@ -429,6 +429,49 @@ class CheckpointSaveResult:
     retryable: bool = False
     mastery_established: bool = False
     requires_recreation: bool = False
+    resume_position_observed: bool = False
+
+
+def _read_resume_position_after_unknown_write(
+    host: ReferenceLearningHost, progress_path: str, checkpoint: dict[str, object],
+) -> tuple[int, str] | None:
+    """Observe the requested position, never attribute it to an unacknowledged write."""
+    try:
+        response = host.invoke({
+            "operation": "read_learning_context",
+            "arguments": {"required_paths": [progress_path]},
+        })
+    except OSError:
+        return None
+    if not isinstance(response, dict) or response.get("ok") is not True:
+        return None
+    result = response.get("result")
+    documents = result.get("documents") if isinstance(result, dict) else None
+    if not isinstance(documents, list) or len(documents) != 1:
+        return None
+    document = documents[0]
+    if not isinstance(document, dict) or document.get("path") != progress_path:
+        return None
+    content, token = document.get("content"), document.get("version_token")
+    if not isinstance(content, str) or not isinstance(token, str) or not token:
+        return None
+    try:
+        parsed = _parse_subtopic_progress(content)
+    except FirstUseRejected:
+        return None
+    # progress_path was already matched to the host's bound Main path.
+    _, topic, _, subtopic, _ = progress_path.split("/")
+    if parsed.get("topic") != topic or parsed.get("subtopic") != subtopic:
+        return None
+    persisted = {
+        "milestone": parsed["current"].get("milestone"),
+        "return_point": parsed["resume"].get("return_point"),
+        "ready_next": parsed["resume"].get("ready_next"),
+    }
+    if not (RuntimeSessionBroker._type_sensitive_semantic_equal(persisted, checkpoint)
+            and has_saved_learning_position(parsed)):
+        return None
+    return parsed["revision"], token
 
 
 def save_and_verify_learning_checkpoint(
@@ -479,11 +522,21 @@ def save_and_verify_learning_checkpoint(
     if not write_response.get("ok"):
         error = write_response.get("error") or {}
         write_error_code = error.get("code")
+        if write_error_code == "write_outcome_unknown":
+            observed = _read_resume_position_after_unknown_write(host, progress_path, checkpoint)
+            return CheckpointSaveResult(
+                saved=False,
+                verified=False,
+                status="outcome_unknown",
+                can_save_checkpoint=_host_can_save_checkpoint(host),
+                progress_path=progress_path,
+                revision=observed[0] if observed is not None else None,
+                version_token=observed[1] if observed is not None else None,
+                error_code=write_error_code,
+                resume_position_observed=observed is not None,
+            )
         if write_error_code != "write_published_cleanup_failed":
-            status = {
-                "cas_conflict": "conflict",
-                "write_outcome_unknown": "outcome_unknown",
-            }.get(write_error_code, "rejected")
+            status = "conflict" if write_error_code == "cas_conflict" else "rejected"
             return CheckpointSaveResult(
                 saved=False,
                 verified=False,
@@ -657,18 +710,18 @@ def assess_first_use_ux(
     )
     effective_host = host if host is not None else (result.host if result is not None else None)
     can_save = _host_can_save_checkpoint(effective_host)
+    unknown_checkpoint = (
+        checkpoint_result if checkpoint_result is not None
+        and checkpoint_result.status == "outcome_unknown" else None
+    )
 
     if result is not None:
         setup_preparation_recorded = bool(result.setup_preparation_recorded)
         starter_setup_state = result.starter_setup_state
     else:
         setup_preparation_recorded = False
-        if parsed_progress is not None or (
-            checkpoint_result is not None and (
-                checkpoint_result.saved
-                or checkpoint_result.verified
-                or checkpoint_result.status == "outcome_unknown"
-            )
+        if parsed_progress is not None or unknown_checkpoint is not None or (
+            checkpoint_result is not None and (checkpoint_result.saved or checkpoint_result.verified)
         ):
             starter_setup_state = "established"
         else:
@@ -676,6 +729,14 @@ def assess_first_use_ux(
 
     if starter_setup_state == "unknown":
         learning_position_state = "unknown"
+    elif unknown_checkpoint is not None:
+        # A separate Progress snapshot may predate this attempt; only the
+        # attempt's authorized readback can establish the requested position.
+        learning_position_state = (
+            "resume_position_observed"
+            if starter_setup_state == "established"
+            and unknown_checkpoint.resume_position_observed is True else "unknown"
+        )
     elif starter_setup_state == "not_established":
         learning_position_state = "not_saved"
     elif checkpoint_result is not None:
@@ -702,10 +763,14 @@ def assess_first_use_ux(
 
     if (result is not None and result.status == "outcome_unknown") or starter_setup_state == "unknown":
         phase = "outcome_unknown"
+    elif unknown_checkpoint is not None and learning_position_state == "unknown":
+        phase = "checkpoint_outcome_unknown"
     elif starter_setup_state == "not_established":
         phase = "preparation_recorded" if setup_preparation_recorded else "not_started"
     elif learning_position_state == "saved_verified":
         phase = "checkpoint_saved_verified"
+    elif learning_position_state == "resume_position_observed":
+        phase = "checkpoint_resume_observed"
     else:
         phase = "starter_setup_established"
 

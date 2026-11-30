@@ -230,4 +230,16 @@ states; `save_and_verify_learning_checkpoint` uses the authorized Host write and
 readback to verify a checkpoint. Result labels such as `already_applied` and
 `delivery_pending` do not imply checkpoint writability without a live writable
 Host or require recreating setup. Declining setup allows teaching to continue.
-See `tests/test_first_use_ux.py` for synthetic coverage.
+
+If the checkpoint write acknowledgement was lost (`write_outcome_unknown`),
+the helper makes one authorized read of the same bound Progress path, not a
+second write. An exact matching non-starter position is reported separately as
+`resume_position_observed`: the learner can continue from the position currently
+on record, but the write itself remains `outcome_unknown` and is not marked
+saved, verified, or retryable. When the read is missing, denied, invalid, or
+different, `assess_first_use_ux` reports the checkpoint as `unknown` (phase
+`checkpoint_outcome_unknown` if the setup outcome is known). A separately
+supplied older Progress cannot mark this attempt saved or not saved; a read of
+Progress with no current attempt still describes the stored position. This adds
+no host operation or authority. See `tests/test_checkpoint_unknown_readback.py`
+for synthetic coverage.
