@@ -26,9 +26,10 @@ and its full, lowercase 40-character head SHA. Using the CLI:
 
 Linux and every Windows shard verify the checkout before installing or running
 candidate code. A moved branch fails rather than testing the wrong revision.
-The Actions run is attached to `main`; use the logged checkout SHA to identify
-what was tested. It does not replace required PR checks (which still test the
-merge result), merge anything, or change the Runtime-Control deployment pin.
+GitHub attaches this `workflow_dispatch` run to `main`: verify the logged checkout
+SHA and result in Linux and all four Windows shards. A manual result is neither
+a `push` check for `main` nor a required PR check (which tests the merge result).
+It does not merge anything or change the Runtime-Control deployment pin.
 
 ## Offline validation and retained evidence
 

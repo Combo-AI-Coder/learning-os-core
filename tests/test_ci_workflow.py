@@ -2,6 +2,7 @@
 import copy
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -117,7 +118,7 @@ def check_workflow(document):
                 or steps[2].get("env") != {"EXPECTED_SHA": "${{ steps.manual_target.outputs.sha }}"}
                 or steps[3] is not setup_python):
             raise ValueError(f"Job {name} must resolve, checkout, and verify before any candidate code")
-        if any(steps[i].get("shell") != "python -I {0}"
+        if any(steps[i].get("shell") != 'python -I "{0}"'
                or steps[i].get("working-directory") != "${{ runner.temp }}"
                or "${{" in steps[i].get("run", "")
                for i in (0, 2)):
@@ -140,6 +141,18 @@ def check_workflow(document):
     win_runs = [step.get("run", "") for step in windows_shards["steps"]]
     if "git diff --check" not in win_runs:
         raise ValueError("Windows job must run git diff --check")
+
+
+def run_manual_step(step, cwd, env):
+    # Hosted runners substitute the script path into the shell argument string.
+    with tempfile.TemporaryDirectory(prefix="runner temp ") as directory:
+        script = Path(directory) / "manual check.py"
+        script.write_text(step["run"], encoding="utf-8")
+        argv = shlex.split(step["shell"].format(script))
+        if argv != ["python", "-I", str(script)]:
+            raise AssertionError("The isolated verifier must receive the entire script path")
+        return subprocess.run([sys.executable, *argv[1:]], cwd=cwd, env=env,
+                              capture_output=True, text=True)
 
 
 class CIWorkflowTests(unittest.TestCase):
@@ -200,8 +213,7 @@ class CIWorkflowTests(unittest.TestCase):
                     env = {**os.environ, "GITHUB_OUTPUT": str(path), "GITHUB_SHA": base_sha,
                            "GITHUB_REF": "refs/heads/" + workflow_ref, "CANDIDATE_BRANCH": branch,
                            "CANDIDATE_SHA": expected}
-                    result = subprocess.run([sys.executable, "-I", "-c", steps[0]["run"]],
-                                            cwd=tmp, env=env, capture_output=True, text=True)
+                    result = run_manual_step(steps[0], tmp, env)
                     if output is None:
                         self.assertNotEqual(result.returncode, 0)
                         self.assertFalse(path.exists())
@@ -211,7 +223,7 @@ class CIWorkflowTests(unittest.TestCase):
                                               path.read_text(encoding="utf-8").splitlines()), output)
 
     def test_manual_checkout_must_match_exact_revision(self):
-        verify = self.workflow["jobs"]["validate"]["steps"][2]["run"]
+        verify = self.workflow["jobs"]["validate"]["steps"][2]
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
             subprocess.run(["git", "-c", "user.name=Synthetic", "-c", "user.email=test@example.invalid",
@@ -220,10 +232,9 @@ class CIWorkflowTests(unittest.TestCase):
             sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp, text=True).strip()
             for expected, success in ((sha, True), ("0" * 40, False)):
                 with tempfile.TemporaryDirectory() as runner_temp:
-                    result = subprocess.run([sys.executable, "-I", "-c", verify], cwd=runner_temp,
-                                            env={**os.environ, "EXPECTED_SHA": expected,
-                                                 "GITHUB_WORKSPACE": tmp, "PYTHONPATH": tmp},
-                                            capture_output=True, text=True)
+                    result = run_manual_step(verify, runner_temp,
+                                             {**os.environ, "EXPECTED_SHA": expected,
+                                              "GITHUB_WORKSPACE": tmp, "PYTHONPATH": tmp})
                 self.assertEqual(result.returncode == 0, success, result.stderr)
                 self.assertIn(sha, result.stdout if success else result.stderr)
 

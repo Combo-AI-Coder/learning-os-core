@@ -34,7 +34,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         # Keep candidate Python modules and executables off the verifier's lookup path.
         working-directory: ${{ runner.temp }}
-        shell: python -I {0}
+        shell: python -I "{0}"
         env:
           CANDIDATE_BRANCH: ${{ inputs.candidate_branch }}
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
@@ -63,7 +63,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         # Keep candidate Python modules and executables off the verifier's lookup path.
         working-directory: ${{ runner.temp }}
-        shell: python -I {0}
+        shell: python -I "{0}"
         env:
           EXPECTED_SHA: ${{ steps.manual_target.outputs.sha }}
         run: |
