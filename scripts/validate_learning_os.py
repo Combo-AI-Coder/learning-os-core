@@ -1588,7 +1588,10 @@ class DeploymentValidator:
         self.resolve_snapshots(); self.load_locator(); self.load_contract()
         if self.contract is None: return self.findings
         self.check_contract_structure(); self.check_trust_boundary()
-        self.check_identity(); self.reuse_sub_surfaces()
+        self.check_identity()
+        # Do not inspect downstream snapshot contents after a trust preflight error.
+        if not any(f.severity == "error" for f in self.findings):
+            self.reuse_sub_surfaces()
         return self.findings
     # --- snapshots：必须是携带 trusted provenance 的 RepositorySnapshot ---
     def resolve_snapshots(self):
@@ -1683,8 +1686,8 @@ class DeploymentValidator:
             exp=self.locator["runtime_control"].get("repository_id")
             if isinstance(exp,int) and self.control_snap.repository_id!=exp:
                 self.error("deployment.control_identity","<control-snapshot>",f"resolved Runtime-Control repository ID {self.control_snap.repository_id} != trusted locator expected {exp} (trust failure)")
-        core=d.get("core") or {}
-        if self.core_snap is not None:
+        core=d.get("core")
+        if self.core_snap is not None and isinstance(core,dict):
             if isinstance(core.get("repository_id"),int):
                 if self.core_snap.repository_id!=core["repository_id"]:
                     self.error("deployment.core_identity","<core-snapshot>",f"contract core.repository_id {core['repository_id']} != trusted snapshot provenance {self.core_snap.repository_id}")
