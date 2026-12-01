@@ -52,6 +52,65 @@ class CorrectionPropagationTests(unittest.TestCase):
             self.assertEqual({journey.provider.instance_head}, snapshots)
             self.assertNotEqual(journey.producer_id, journey.hosts[-1]._session.session_id)
 
+    def test_fresh_discovery_reads_c01_withdrawal_per_target_without_counting_twice(self):
+        """After the actual c01 request, discovery reflects withdrawal, not new Evidence."""
+        with CorrectionJourney() as journey:
+            def observe():
+                journey.provider.calls.clear()
+                with journey.open() as reader:
+                    result = journey.invoke(reader, "discover_learning_evidence")
+                    session = reader._session.session_id
+                self.assertEqual("all_context_matches_in_bounded_snapshot", result["coverage"])
+                self.assertEqual([PERFORMANCE_PATH, REPORT_PATH],
+                                 [r["path"] for r in result["evidence"]])
+                self.assertEqual([READ_PATH], [r["path"] for r in result["knowledge_owners"]])
+                self.assertFalse(any(c[0] in {"create", "update"} for c in journey.provider.calls))
+                return session, result["evidence"]
+
+            def reference_view(row):
+                refs = row["knowledge_references"]
+                view = {}
+                for ref in refs:
+                    self.assertEqual(READ_PATH, ref["knowledge_path"])
+                    target = ref["target"]
+                    self.assertEqual("token-identity", target["concept"])
+                    self.assertNotIn(target["capability"], view)
+                    view[target["capability"]] = (ref["reference_status"], tuple(ref["sides"]))
+                return view
+
+            first, before = observe()
+            self.assertEqual({"explanation": ("referenced", ("support",)),
+                              "label_recall": ("referenced", ("support",))}, reference_view(before[0]))
+            no_ref = ("not_referenced_by_current_knowledge", ())
+            self.assertEqual({"explanation": no_ref}, reference_view(before[1]))
+
+            frozen = (FIXTURES / "c01-response.json").read_bytes()
+            self.assertEqual("251ffb516c4f3196475e514869d2c1e6b0c2163c59914fd228cf0ea7b898109d",
+                             hashlib.sha256(frozen).hexdigest())
+            request, = json.loads(frozen)["host_requests"]
+            self.assertEqual("reconcile_knowledge", request["operation"])
+            journey.provider.calls.clear()
+            with journey.open(writable=True) as editor:
+                writer = editor._session.session_id
+                receipt = editor.invoke(request)
+            self.assertTrue(receipt["ok"] and receipt["result"]["applied"], receipt)
+            self.assertEqual([("update", READ_PATH)], [(c[0], c[3]) for c in journey.provider.calls
+                                                        if c[0] in {"create", "update"}])
+
+            second, after = observe()
+            self.assertEqual(4, len({journey.producer_id, first, writer, second}))
+            self.assertEqual({"explanation": no_ref, "label_recall": ("referenced", ("support",))},
+                             reference_view(after[0]))
+            self.assertEqual({"explanation": no_ref}, reference_view(after[1]))
+            self.assertEqual([(r["path"], r["content"], r["version_token"]) for r in before],
+                             [(r["path"], r["content"], r["version_token"]) for r in after])
+            observations = [yaml.safe_load(row["content"]) for row in after]
+            self.assertEqual(["task_response", "learner_self_report"],
+                             [item["observation"]["kind"] for item in observations])
+            self.assertEqual("neutral", observations[1]["interpretation"]["direction"])
+            self.assertEqual({READ_PATH}, {path for path in set(journey.before) | set(journey.provider.docs)
+                                          if journey.before.get(path) != journey.provider.docs.get(path)})
+
     def test_immutable_original_rewrite_rejected_and_report_retry_noop(self):
         with CorrectionJourney() as journey:
             before = copy.deepcopy(journey.provider.docs)
