@@ -1,6 +1,10 @@
 """Structural CI workflow contract tests."""
 import copy
+import os
 import re
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 import unittest
 
@@ -9,20 +13,33 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 HEX40 = re.compile(r"@[0-9a-f]{40}\b")
+MANUAL_IF = "github.event_name == 'workflow_dispatch'"
+AUTO_CACHE = "${{ github.event_name != 'workflow_dispatch' && 'pip' || '' }}"
+MANUAL_NAMES = ("Resolve manual validation target", "Verify manual checkout before running repository code")
 
 
 def check_workflow(document):
     # BaseLoader keeps YAML's `on` key as a string, unlike YAML 1.1 booleans.
-    expected_on = {"push": {"branches": ["main"], "tags": ["**"]}, "pull_request": ""}
-    if document.get("on") != expected_on:
-        raise ValueError("CI must retain main/all-tag pushes and default PR events")
+    events = document.get("on", {})
+    if (set(events) != {"push", "pull_request", "workflow_dispatch"}
+            or events.get("push") != {"branches": ["main"], "tags": ["**"]}
+            or events.get("pull_request") != ""):
+        raise ValueError("CI must retain main/all-tag pushes, default PR events and manual dispatch")
+    dispatch = events["workflow_dispatch"]
+    if not isinstance(dispatch, dict) or set(dispatch) != {"inputs"}:
+        raise ValueError("Manual validation must expose only its candidate inputs")
+    inputs = dispatch["inputs"]
+    if (set(inputs) != {"candidate_branch", "candidate_sha"}
+            or any(item.get("type") != "string" or item.get("required") != "false"
+                   or item.get("default", "") != "" for item in inputs.values())):
+        raise ValueError("Manual validation requires optional branch and SHA string inputs")
     if document.get("permissions") != {"contents": "read"}:
         raise ValueError("CI permissions must remain read-only")
     if document.get("concurrency") != {
-        "group": "validate-core-${{ github.ref }}",
+        "group": "validate-core-${{ github.event_name == 'workflow_dispatch' && format('manual-{0}', github.run_id) || github.ref }}",
         "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
     }:
-        raise ValueError("CI must group runs by ref and cancel in-progress PR checks only")
+        raise ValueError("Manual runs must not displace push, PR, or other manual runs")
 
     jobs = document.get("jobs") or {}
     if set(jobs) != {"validate", "validate-windows-shard", "validate-windows"}:
@@ -85,15 +102,28 @@ def check_workflow(document):
         )
         setup_options = setup_python.get("with") or {}
         if (
-            setup_options.get("cache") != "pip"
+            setup_options.get("cache") != AUTO_CACHE
             or setup_options.get("cache-dependency-path") != "requirements-dev.txt"
         ):
-            raise ValueError(f"Job {name} must cache pip using requirements-dev.txt")
-        if not any(step.get("uses", "").startswith("actions/checkout@") for step in steps):
-            raise ValueError(f"Job {name} must use actions/checkout")
-        for step in steps:
-            if "if" in step or step.get("continue-on-error", "false") != "false":
-                raise ValueError(f"Steps in {name} cannot be skipped or allowed to fail")
+            raise ValueError(f"Job {name} must cache requirements only for push and PR events")
+        if (len(steps) < 4 or steps[0].get("name") != MANUAL_NAMES[0]
+                or steps[0].get("id") != "manual_target"
+                or steps[0].get("env") != {"CANDIDATE_BRANCH": "${{ inputs.candidate_branch }}",
+                                           "CANDIDATE_SHA": "${{ inputs.candidate_sha }}"}
+                or not steps[1].get("uses", "").startswith("actions/checkout@")
+                or steps[1].get("with") != {"ref": "${{ steps.manual_target.outputs.ref }}",
+                                            "persist-credentials": "false"}
+                or steps[2].get("name") != MANUAL_NAMES[1]
+                or steps[2].get("env") != {"EXPECTED_SHA": "${{ steps.manual_target.outputs.sha }}"}
+                or steps[3] is not setup_python):
+            raise ValueError(f"Job {name} must resolve, checkout, and verify before any candidate code")
+        if any(steps[i].get("shell") != "python" or "${{" in steps[i].get("run", "")
+               for i in (0, 2)):
+            raise ValueError("Manual inputs must stay out of script source")
+        for i, step in enumerate(steps):
+            expected_if = MANUAL_IF if i in (0, 2) else None
+            if step.get("if") != expected_if or step.get("continue-on-error", "false") != "false":
+                raise ValueError(f"Only the two manual input checks may be skipped in {name}")
             uses = step.get("uses")
             if uses and not HEX40.search(uses):
                 raise ValueError(f"Action {uses} must be pinned to a full 40-hex commit SHA")
@@ -122,7 +152,7 @@ class CIWorkflowTests(unittest.TestCase):
 
     def test_event_contract(self):
         events = self.workflow["on"]
-        self.assertEqual(set(events), {"push", "pull_request"})
+        self.assertEqual(set(events), {"push", "pull_request", "workflow_dispatch"})
         self.assertEqual(events["push"], {"branches": ["main"], "tags": ["**"]})
         self.assertEqual(events["pull_request"], "")
 
@@ -136,17 +166,62 @@ class CIWorkflowTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     check_workflow(candidate)
 
-    def test_rejects_pr_filters_or_extra_dispatch(self):
+    def test_rejects_pr_filters_or_unrestricted_dispatch(self):
         for events in (
             {**self.workflow["on"], "pull_request": {"paths": ["scripts/**"]}},
             {**self.workflow["on"], "pull_request": {"types": ["ready_for_review"]}},
             {**self.workflow["on"], "workflow_dispatch": ""},
+            {**self.workflow["on"], "repository_dispatch": ""},
         ):
             with self.subTest(events=events):
                 candidate = copy.deepcopy(self.workflow)
                 candidate["on"] = events
                 with self.assertRaises(ValueError):
                     check_workflow(candidate)
+
+    def test_manual_target_selection(self):
+        steps = self.workflow["jobs"]["validate"]["steps"]
+        windows = self.workflow["jobs"]["validate-windows-shard"]["steps"]
+        self.assertEqual([steps[0], steps[2]], [windows[0], windows[2]])
+        sha, base_sha = "a" * 40, "b" * 40
+        for branch, expected, workflow_ref, output in (
+            ("", "", "main", {"ref": "", "sha": base_sha}),
+            ("feature/test", sha, "main", {"ref": "refs/heads/feature/test", "sha": sha}),
+            ("", sha, "main", None), ("feature/test", "", "main", None),
+            ("feature/test", "abcd", "main", None), ("feature/test", "A" * 40, "main", None),
+            ("feature..test", sha, "main", None), ("refs/pull/1/merge", sha, "main", None),
+            ("feature\nref=main", sha, "main", None), ("", "", "unreviewed", None),
+        ):
+            with self.subTest(branch=branch, expected=expected, workflow_ref=workflow_ref):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "output"
+                    env = {**os.environ, "GITHUB_OUTPUT": str(path), "GITHUB_SHA": base_sha,
+                           "GITHUB_REF": "refs/heads/" + workflow_ref, "CANDIDATE_BRANCH": branch,
+                           "CANDIDATE_SHA": expected}
+                    result = subprocess.run([sys.executable, "-c", steps[0]["run"]],
+                                            cwd=tmp, env=env, capture_output=True, text=True)
+                    if output is None:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertFalse(path.exists())
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(dict(line.split("=", 1) for line in
+                                              path.read_text(encoding="utf-8").splitlines()), output)
+
+    def test_manual_checkout_must_match_exact_revision(self):
+        verify = self.workflow["jobs"]["validate"]["steps"][2]["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+            subprocess.run(["git", "-c", "user.name=Synthetic", "-c", "user.email=test@example.invalid",
+                            "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture"],
+                           cwd=tmp, check=True)
+            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp, text=True).strip()
+            for expected, success in ((sha, True), ("0" * 40, False)):
+                result = subprocess.run([sys.executable, "-c", verify], cwd=tmp,
+                                        env={**os.environ, "EXPECTED_SHA": expected},
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+                self.assertIn(sha, result.stdout if success else result.stderr)
 
     def test_rejects_job_timeout_skip_or_cancellation_changes(self):
         candidates = []

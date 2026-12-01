@@ -5,12 +5,22 @@ on:
     branches: [main]
     tags: ['**']
   pull_request:
+  workflow_dispatch:
+    inputs:
+      candidate_branch:
+        description: 'Optional branch in this repository; supply its exact head SHA below.'
+        type: string
+        required: false
+      candidate_sha:
+        description: 'Full 40-character lowercase SHA of that branch head. Leave both inputs blank for main.'
+        type: string
+        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: validate-core-${{ github.ref }}
+  group: validate-core-${{ github.event_name == 'workflow_dispatch' && format('manual-{0}', github.run_id) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -18,13 +28,50 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - &manual_target
+        name: Resolve manual validation target
+        id: manual_target
+        if: github.event_name == 'workflow_dispatch'
+        shell: python
+        env:
+          CANDIDATE_BRANCH: ${{ inputs.candidate_branch }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          import os, re, subprocess
+          if os.environ["GITHUB_REF"] != "refs/heads/main":
+              raise SystemExit("Choose main as the workflow branch.")
+          branch, sha = os.environ["CANDIDATE_BRANCH"], os.environ["CANDIDATE_SHA"]
+          if bool(branch) != bool(sha):
+              raise SystemExit("Supply both the repository branch and its exact head SHA, or neither.")
+          ref = ""
+          if branch:
+              ref = "refs/heads/" + branch
+              if branch.startswith(("-", "refs/")) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                  raise SystemExit("Expected a plain branch name and a full lowercase commit SHA.")
+              subprocess.run(["git", "check-ref-format", ref], check=True)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print("ref=" + ref, file=out)
+              print("sha=" + (sha or os.environ["GITHUB_SHA"]), file=out)
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ steps.manual_target.outputs.ref }}
           persist-credentials: false
+      - &verify_manual_target
+        name: Verify manual checkout before running repository code
+        if: github.event_name == 'workflow_dispatch'
+        shell: python
+        env:
+          EXPECTED_SHA: ${{ steps.manual_target.outputs.sha }}
+        run: |
+          import os, subprocess
+          actual = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          if actual != os.environ["EXPECTED_SHA"]:
+              raise SystemExit("Branch head changed or does not match the requested SHA: " + actual)
+          print("Exact validated input checkout: " + actual)
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
-          cache: 'pip'
+          cache: ${{ github.event_name != 'workflow_dispatch' && 'pip' || '' }}
           cache-dependency-path: requirements-dev.txt
       - name: Install validator dependency
         run: python -m pip install -r requirements-dev.txt
@@ -136,13 +183,16 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONPATH: '.'
     steps:
+      - *manual_target
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ steps.manual_target.outputs.ref }}
           persist-credentials: false
+      - *verify_manual_target
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
-          cache: 'pip'
+          cache: ${{ github.event_name != 'workflow_dispatch' && 'pip' || '' }}
           cache-dependency-path: requirements-dev.txt
       - run: python -m pip install -r requirements-dev.txt
       - run: python scripts/validate_learning_os.py . --core
