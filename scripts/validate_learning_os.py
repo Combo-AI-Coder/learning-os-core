@@ -367,54 +367,96 @@ class Validator:
 CORE_SCHEMA="0.4"
 CORE_ALLOWED_TOP={"config","protocol","domains","scripts","tests","docs",".github"}
 CORE_ALLOWED_FILES={"README.md","AGENTS.md","requirements-dev.txt",".gitignore","LICENSE"}
+CORE_CACHE_DIRS={".pytest_cache",".ruff_cache","__pycache__",".mypy_cache"}
 CORE_PROHIBITED_TOP={"learner":"learner state","evidence":"evidence","topics":"topic execution state","execution":"execution state","coordination":"coordination state","runtime":"runtime state incl. private runtime/lineages control"}
 CORE_CONFIG_FORBIDDEN={"project.yaml":"instance-authoritative project configuration","project-instructions.md":"instance-local instructions","project-ui-bootstrap.md":"instance-local UI bootstrap","deployment.yaml":"control-plane deployment binding","instance.yaml":"instance plane configuration"}
 CORE_INSTANCE_DOC_TYPES={"lineage_control","branch_runtime","learning_handoff","conversation_sequence_registry","project_config","deployment_binding","migration_transaction","evidence","learner_background","learner_model","learner_calibration","learner_costs","learner_execution","learner_knowledge","topic_goal","topic_plan","topic_progress","topic_deferred","subtopic_definition","subtopic_plan","subtopic_progress","weekly_execution","daily_execution","execution_session","branch_registry","branch_report","coordination_event","hub_runtime","topic_report"}
 CORE_PROHIBITED_KEYS={"canonical_status","deployment_status","deployment_epoch","active_deployment","write_state","active_deployed_commit","deployed_commit","deployed_core_commit","deployment_binding","migration_authorized","migration_authorization","active_generation","pending_handoff","lineage_control","repository_id","repository_full_name","instance_repository_id","instance_repository_full_name","core_repository_id","secret","secrets","token","tokens","password","api_key","api_token","private_key","credential","credentials"}
 CORE_TOKEN_RE=re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}\b")
 CORE_FIXTURE_DIR="tests/fixtures"
+# This historical archive contains synthetic evaluation output and is still scanned.
+CORE_SYNTHETIC_EVIDENCE_DIR="docs/evaluations/core34-lost-ack/evidence"
+
+
+def is_core_auxiliary_asset(path):
+    parts=path.split("/")
+    return parts[0]=="docs" or (
+        parts[0]=="domains" and len(parts)>=3
+        and not (len(parts)==3 and parts[-1]=="curriculum.yaml")
+    )
 
 class CoreValidator:
     """Deterministic validate_core(core_snapshot) surface for the V0.4 Core plane."""
-    def __init__(self,root:Path): self.root=root.resolve(); self.findings=[]; self.yaml_docs={}; self.text_docs=[]
+    def __init__(self,root:Path):
+        self.root=root.resolve()
+        self.findings=[]
+        self.documents={}
+        self.text_docs=[]
+        self.domain_bases=set()
     def error(self,c,p,m): self.findings.append(Finding("error",c,p,m))
     def run(self):
         if not self.root.is_dir(): self.error("core.snapshot",".","core snapshot root is not a directory"); return self.findings
-        self.scan_top(); self.collect(); self.check_documents(); self.check_core_config(); return self.findings
-    def scan_top(self):
-        for e in sorted(self.root.iterdir()):
-            n=e.name
-            if n==".git": continue
-            if e.is_dir():
-                if n in CORE_PROHIBITED_TOP:
-                    code="core.private_lineage" if n=="runtime" else "core.plane"
-                    self.error(code,n,f"Core snapshot must not contain {n}/ ({CORE_PROHIBITED_TOP[n]} belongs to Instance/Control planes)")
-                elif n not in CORE_ALLOWED_TOP: self.error("core.top_level",n,f"unexpected top-level directory {n}/")
-                if n=="config":
-                    for f in sorted(e.iterdir()):
-                        if f.name in CORE_CONFIG_FORBIDDEN: self.error("core.config_forbidden",f"config/{f.name}",CORE_CONFIG_FORBIDDEN[f.name])
-                        elif f.name!="core.yaml": self.error("core.config_entry",f"config/{f.name}","only config/core.yaml is allowed in the Core config directory")
-            elif n not in CORE_ALLOWED_FILES: self.error("core.top_level",n,f"unexpected top-level file {n}")
-    def collect(self):
-        for f in sorted(self.root.rglob("*.y*ml")):
-            rp=f.relative_to(self.root); p=rp.as_posix()
-            if rp.parts[0]==".git": continue
-            try: d=yaml.safe_load(f.read_text(encoding="utf-8"))
-            except Exception as e: self.yaml_docs[p]=None; self.error("core.yaml_parse",p,str(e)); continue
-            if not isinstance(d,dict): self.yaml_docs[p]=None; self.error("core.yaml_mapping",p,"Core YAML must be a mapping")
-            else: self.yaml_docs[p]=d
-        # Markdown documents are scanned for credential material at text level.
-        # tests/ may legitimately contain token patterns as test material.
-        for f in sorted(self.root.rglob("*.md")):
-            rp=f.relative_to(self.root)
-            if rp.parts[0] in (".git","tests"): continue
-            self.text_docs.append(f)
+        self.scan(self.root); self.check_documents(); self.check_core_config(); return self.findings
+    def scan(self,directory):
+        for entry in sorted(directory.iterdir()):
+            relative=entry.relative_to(self.root)
+            path=relative.as_posix()
+            name=entry.name
+            mode=entry.lstat().st_mode
+            if stat.S_ISLNK(mode) or entry.is_junction():
+                self.error("core.symlink",path,"Core paths must not be symlinks or junctions")
+                continue
+            is_dir=stat.S_ISDIR(mode)
+            if path==".git" or (is_dir and name in CORE_CACHE_DIRS):
+                continue
+            if directory==self.root:
+                if is_dir and name in CORE_PROHIBITED_TOP:
+                    code="core.private_lineage" if name=="runtime" else "core.plane"
+                    self.error(code,path,f"Core snapshot must not contain {name}/ ({CORE_PROHIBITED_TOP[name]} belongs to Instance/Control planes)")
+                elif name not in (CORE_ALLOWED_TOP if is_dir else CORE_ALLOWED_FILES):
+                    self.error("core.top_level",path,f"unexpected top-level {'directory' if is_dir else 'file'}")
+            elif len(relative.parts)==2 and relative.parts[0]=="config":
+                if name in CORE_CONFIG_FORBIDDEN:
+                    self.error("core.config_forbidden",path,CORE_CONFIG_FORBIDDEN[name])
+                elif name!="core.yaml":
+                    self.error("core.config_entry",path,"only config/core.yaml is allowed in the Core config directory")
+
+            auxiliary=is_core_auxiliary_asset(path)
+            if is_dir:
+                if len(relative.parts)==2 and relative.parts[0]=="domains":
+                    self.domain_bases.add(name)
+                if auxiliary and name.lower() in CORE_PROHIBITED_TOP and path!=CORE_SYNTHETIC_EVIDENCE_DIR:
+                    self.error("core.plane",path,f"forbidden Instance/Control directory: {CORE_PROHIBITED_TOP[name.lower()]}")
+                self.scan(entry)
+            elif stat.S_ISREG(mode):
+                self.collect(entry,path,auxiliary)
+            else:
+                self.error("core.path_type",path,"Core files must be ordinary files")
+    def collect(self,entry,path,auxiliary):
+        suffix=entry.suffix.lower()
+        if suffix in {".yaml",".yml"} or (auxiliary and suffix==".json"):
+            parser=json.loads if suffix==".json" else yaml.safe_load
+            kind="json" if suffix==".json" else "yaml"
+            try:
+                document=parser(entry.read_text(encoding="utf-8"))
+            except (OSError,ValueError,yaml.YAMLError) as exc:
+                self.documents[path]=None
+                self.error(f"core.{kind}_parse",path,str(exc))
+                return
+            if not auxiliary and not isinstance(document,dict):
+                self.error("core.yaml_mapping",path,"Core YAML must be a mapping")
+                document=None
+            self.documents[path]=document
+        elif suffix==".md" and not path.startswith("tests/"):
+            self.text_docs.append(entry)
     def check_keys(self,p,d,fixture=False):
         def walk(x,path):
             if isinstance(x,dict):
                 for k,v in x.items():
                     kp=f"{path}.{k}" if path else str(k)
                     if not fixture and k in CORE_PROHIBITED_KEYS: self.error("core.prohibited_key",f"{p}:{kp}",f"forbidden ownership/authority key: {k}")
+                    if not fixture and k=="document_type" and isinstance(v,str) and v in CORE_INSTANCE_DOC_TYPES:
+                        self.error("core.plane_document",p,f"{v} is Instance/Control plane material")
                     walk(v,kp)
             elif isinstance(x,list):
                 for i,v in enumerate(x): walk(v,f"{path}[{i}]")
@@ -422,24 +464,22 @@ class CoreValidator:
                 self.error("core.credential_value",f"{p}:{path}","structurally detected credential/token value")
         walk(d,"")
     def check_documents(self):
-        for p,d in self.yaml_docs.items():
+        for p,d in self.documents.items():
             if d is None: continue
             # Synthetic fixtures and .github platform workflows are exempt
             # from document-type/ownership-key checks; credential values are
             # still rejected everywhere.
             fixture=p.startswith(CORE_FIXTURE_DIR+"/") or p.startswith(".github/")
-            if fixture: self.check_keys(p,d,fixture=True); continue
-            t=d.get("document_type")
-            if t is None: self.error("core.document_type",p,"missing document_type")
-            elif t in CORE_INSTANCE_DOC_TYPES: self.error("core.plane_document",p,f"{t} is Instance/Control plane material")
-            self.check_keys(p,d)
+            if not fixture and not is_core_auxiliary_asset(p) and d.get("document_type") is None:
+                self.error("core.document_type",p,"missing document_type")
+            self.check_keys(p,d,fixture=fixture)
         for f in self.text_docs:
             if CORE_TOKEN_RE.search(f.read_text(encoding="utf-8")):
                 self.error("core.credential_value",f.relative_to(self.root).as_posix(),"structurally detected credential/token value in document text")
     def check_core_config(self):
         p="config/core.yaml"
-        if p not in self.yaml_docs: self.error("core.config_missing",p,"config/core.yaml is required (fail closed)"); return
-        d=self.yaml_docs[p]
+        if p not in self.documents: self.error("core.config_missing",p,"config/core.yaml is required (fail closed)"); return
+        d=self.documents[p]
         if d is None: return
         if d.get("schema_version")!=CORE_SCHEMA: self.error("core.schema_version",p,f"core contract requires schema_version {CORE_SCHEMA!r}")
         if d.get("document_type")!="core_config": self.error("core.document_type",p,"requires document_type core_config")
@@ -471,15 +511,14 @@ class CoreValidator:
         for k,v in proto.items():
             _,reason,message=resolve_repository_relative_file(self.root,v)
             if reason is not None: self.error("core.protocol_route",p,f"protocol.{k} -> invalid repository-relative file {v!r}: {reason}: {message}")
-        pdir=self.root/"protocol"
-        if pdir.is_dir():
-            for fmd in sorted(pdir.glob("*.md")):
-                if f"protocol/{fmd.name}" not in routed: self.error("core.protocol_orphan",f"protocol/{fmd.name}","protocol document is not routed by config/core.yaml")
+        for fmd in self.text_docs:
+            if fmd.parent==self.root/"protocol" and f"protocol/{fmd.name}" not in routed:
+                self.error("core.protocol_orphan",f"protocol/{fmd.name}","protocol document is not routed by config/core.yaml")
         g=(d.get("governance") or {}).get("core_mutation") or {}
         if g.get("model")!="pull_request_required": self.error("core.governance_model",p,"governance.core_mutation.model must be pull_request_required")
         dom=d.get("domains") or {}; bases=dom.get("reusable_bases")
         if not (isinstance(bases,list) and bases and all(isinstance(x,str) and x for x in bases)): self.error("core.domains_declared",p,"domains.reusable_bases must be a non-empty string list"); bases=[]
-        ddir=self.root/"domains"; actual={x.name for x in ddir.iterdir() if x.is_dir()} if ddir.is_dir() else set()
+        actual=self.domain_bases
         for extra in sorted(actual-set(bases)): self.error("core.domain_undeclared",f"domains/{extra}","domain base present in tree but not declared by config/core.yaml")
         for base in bases:
             if base not in actual: self.error("core.domain_declared_missing",f"domains/{base}","declared reusable base has no directory")
@@ -488,7 +527,7 @@ class CoreValidator:
         if not r.is_file(): self.error("core.readme","README.md","Core README is required")
     def check_domain_bases(self,bases):
         for base in bases:
-            p=f"domains/{base}/curriculum.yaml"; d=self.yaml_docs.get(p)
+            p=f"domains/{base}/curriculum.yaml"; d=self.documents.get(p)
             if d is None: self.error("core.domain_document",p,"reusable base must contain a valid curriculum.yaml"); continue
             if d.get("document_type")!="curriculum": self.error("core.domain_document",p,"requires document_type curriculum"); continue
             if (d.get("domain") or {}).get("id")!=base: self.error("core.domain_identity",p,f"domain.id must be {base!r}")
