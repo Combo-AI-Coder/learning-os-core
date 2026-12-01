@@ -372,7 +372,11 @@ class DeploymentValidationTests(unittest.TestCase):
         # copytree 注入 learner/（Instance plane 内容）→ validate_core FAIL 透传。
         with tempfile.TemporaryDirectory() as td:
             broken = Path(td) / "core"  # 目标必须是尚不存在的子目录
-            shutil.copytree(self.core_root, broken, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+            shutil.copytree(
+                self.core_root,
+                broken,
+                ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"),
+            )
             (broken / "learner").mkdir()
             (broken / "learner" / "x.yaml").write_text("document_type: learner_model\nschema_version: '0.3'\n", encoding="utf-8")
             ctrl = RepositorySnapshot(self.control, RC_ID)

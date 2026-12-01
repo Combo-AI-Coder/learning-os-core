@@ -124,6 +124,21 @@ class CoreValidatorTests(unittest.TestCase):
     def test_minimal_valid_core_snapshot(self):
         self.assert_valid(self.make_snapshot())
 
+    def test_standard_local_cache_directories_are_ignored(self):
+        root = self.make_snapshot()
+        for directory in (".pytest_cache", ".ruff_cache", "__pycache__", "domains/.mypy_cache"):
+            write_file(root, f"{directory}/scratch.yaml", "not: [valid YAML\n")
+        self.assert_valid(root)
+
+    def test_auxiliary_docs_and_domain_assets_need_no_document_type(self):
+        root = self.make_snapshot()
+        write_file(root, "docs/notes/example.md", "# Development notes\n")
+        write_file(root, "docs/notes/example.yaml", "- one\n- two\n")
+        write_file(root, "docs/examples/example.json", '{"title": "Example"}')
+        write_file(root, "domains/_template/teaching/exercise.yml", "prompt: Try this\n")
+        write_file(root, "domains/_template/teaching/answers.json", '[1, 2]')
+        self.assert_valid(root)
+
     def test_valid_core_config_pass(self):
         # Full contract surface: identity, manifest, compatibility, time,
         # governance, domains and protocol routing all present and valid.
@@ -176,6 +191,24 @@ class CoreValidatorTests(unittest.TestCase):
             "domain": "domain-a", "concepts": {},
         })
         self.assertIn("core.plane_document", core_errors(root))
+
+    def test_auxiliary_assets_reject_forbidden_content(self):
+        root = self.make_snapshot()
+        write_file(root, "docs/learner/notes.md", "# Synthetic learner notes\n")
+        write_file(root, "domains/_template/evidence/snapshot.md", "# Synthetic evidence\n")
+        write_file(root, "docs/private.json", '[{"document_type": "lineage_control"}]')
+        write_file(root, "domains/_template/teaching/private.yml", "- api_key: synthetic\n")
+        write_file(root, "docs/secret.json", '{"value": "ghp_0123456789abcdefGHIJKL"}')
+        self.assertEqual(
+            {(f.code, f.path) for f in validate_core(root)},
+            {
+                ("core.plane", "docs/learner"),
+                ("core.plane", "domains/_template/evidence"),
+                ("core.plane_document", "docs/private.json"),
+                ("core.prohibited_key", "domains/_template/teaching/private.yml:[0].api_key"),
+                ("core.credential_value", "docs/secret.json:value"),
+            },
+        )
 
     def test_fail_instance_authoritative_config(self):
         root = self.make_snapshot()
@@ -276,6 +309,25 @@ class CoreValidatorTests(unittest.TestCase):
         root = self.make_snapshot()
         write_file(root, "stray.txt", "x")
         self.assertIn("core.top_level", core_errors(root))
+
+    def test_fail_unknown_top_level_directory_and_cache_named_file(self):
+        root = self.make_snapshot()
+        (root / "rogue").mkdir()
+        write_file(root, ".pytest_cache", "a file with a cache directory name")
+        self.assertEqual(
+            {f.path for f in validate_core(root) if f.code == "core.top_level"},
+            {"rogue", ".pytest_cache"},
+        )
+
+    def test_fail_symlinks_in_assets_and_at_cache_path(self):
+        root = self.make_snapshot()
+        write_file(root, "docs/example.md", "# Real file\n")
+        self.symlink_or_skip(root / "docs/alias.md", "example.md")
+        self.symlink_or_skip(root / ".pytest_cache", "docs", target_is_directory=True)
+        self.assertEqual(
+            {f.path for f in validate_core(root) if f.code == "core.symlink"},
+            {"docs/alias.md", ".pytest_cache"},
+        )
 
     def test_fail_undeclared_domain_base(self):
         root = self.make_snapshot()

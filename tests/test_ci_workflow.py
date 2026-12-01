@@ -13,9 +13,13 @@ HEX40 = re.compile(r"@[0-9a-f]{40}\b")
 
 def check_workflow(document):
     # BaseLoader keeps YAML's `on` key as a string, unlike YAML 1.1 booleans.
-    expected_on = {"push": {"branches": ["main"], "tags": ["**"]}, "pull_request": ""}
+    expected_on = {
+        "push": {"branches": ["main"], "tags": ["**"]},
+        "pull_request": "",
+        "workflow_dispatch": "",
+    }
     if document.get("on") != expected_on:
-        raise ValueError("CI must retain main/all-tag pushes and default PR events")
+        raise ValueError("CI must retain main/all-tag pushes, default PR events, and manual dispatch")
     if document.get("permissions") != {"contents": "read"}:
         raise ValueError("CI permissions must remain read-only")
     if document.get("concurrency") != {
@@ -33,6 +37,10 @@ def check_workflow(document):
         raise ValueError("Linux validation must report the required check name validate")
 
     windows_shards = jobs["validate-windows-shard"]
+    if "if" in jobs["validate"]:
+        raise ValueError("Linux validation must run on every workflow event")
+    if windows_shards.get("if") != "github.event_name != 'pull_request'":
+        raise ValueError("Windows validation shards must skip pull requests")
     if windows_shards.get("runs-on") != "windows-latest":
         raise ValueError("Windows validation shards must target windows-latest")
     if windows_shards.get("strategy") != {
@@ -44,7 +52,7 @@ def check_workflow(document):
     if jobs["validate-windows"] != {
         "runs-on": "ubuntu-latest",
         "needs": ["validate-windows-shard"],
-        "if": "always()",
+        "if": "always() && github.event_name != 'pull_request'",
         "timeout-minutes": "5",
         "steps": [
             {
@@ -54,7 +62,7 @@ def check_workflow(document):
             },
         ],
     }:
-        raise ValueError("validate-windows must run unconditionally and require successful shards")
+        raise ValueError("validate-windows must skip pull requests and report shard failures on other events")
 
     pytest_commands = {
         "validate": "python -m pytest -p no:cacheprovider -n auto --dist worksteal tests/",
@@ -65,8 +73,8 @@ def check_workflow(document):
     }
     for name, pytest_command in pytest_commands.items():
         job = jobs[name]
-        if "if" in job or job.get("continue-on-error", "false") != "false":
-            raise ValueError(f"Job {name} cannot be skipped or allowed to fail")
+        if job.get("continue-on-error", "false") != "false":
+            raise ValueError(f"Job {name} cannot be allowed to fail")
         timeout = int(job.get("timeout-minutes", "0"))
         if not 1 <= timeout <= 90:
             raise ValueError(f"Job {name} timeout-minutes must remain bounded (1..90)")
@@ -122,9 +130,10 @@ class CIWorkflowTests(unittest.TestCase):
 
     def test_event_contract(self):
         events = self.workflow["on"]
-        self.assertEqual(set(events), {"push", "pull_request"})
+        self.assertEqual(set(events), {"push", "pull_request", "workflow_dispatch"})
         self.assertEqual(events["push"], {"branches": ["main"], "tags": ["**"]})
         self.assertEqual(events["pull_request"], "")
+        self.assertEqual(events["workflow_dispatch"], "")
 
     def test_rejects_lost_tag_coverage_or_restored_feature_pushes(self):
         for push in ({"branches": ["main"]},
@@ -136,11 +145,11 @@ class CIWorkflowTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     check_workflow(candidate)
 
-    def test_rejects_pr_filters_or_extra_dispatch(self):
+    def test_rejects_pr_filters_or_missing_dispatch(self):
         for events in (
             {**self.workflow["on"], "pull_request": {"paths": ["scripts/**"]}},
             {**self.workflow["on"], "pull_request": {"types": ["ready_for_review"]}},
-            {**self.workflow["on"], "workflow_dispatch": ""},
+            {"push": self.workflow["on"]["push"], "pull_request": ""},
         ):
             with self.subTest(events=events):
                 candidate = copy.deepcopy(self.workflow)
@@ -175,6 +184,17 @@ class CIWorkflowTests(unittest.TestCase):
         candidate["jobs"]["validate-windows"]["steps"][0]["run"] = "true"
         with self.assertRaises(ValueError):
             check_workflow(candidate)
+
+    def test_rejects_windows_jobs_running_on_pull_requests(self):
+        for job, condition in (("validate-windows-shard", None), ("validate-windows", "always()")):
+            with self.subTest(job=job):
+                candidate = copy.deepcopy(self.workflow)
+                if condition is None:
+                    del candidate["jobs"][job]["if"]
+                else:
+                    candidate["jobs"][job]["if"] = condition
+                with self.assertRaises(ValueError):
+                    check_workflow(candidate)
 
 
 if __name__ == "__main__":

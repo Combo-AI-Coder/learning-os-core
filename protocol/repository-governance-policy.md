@@ -47,6 +47,7 @@ No write is permitted until current canonical semantics determine the correct ow
 | Core `domains/_template/**` | Core / CORE_PROTECTED | PR + required validation/review | reusable template |
 | Core `domains/<domain>/curriculum.yaml` | Core / CORE_PROTECTED | PR + required validation/review | reusable curriculum base |
 | Core `domains/<domain>/probes.md` when declared by `domains.optional_probe_file` | Core / CORE_PROTECTED | PR + required validation/review | optional pull-loaded reusable teaching/diagnostic asset; absence is normal |
+| Core public-safe teaching and development assets inside a declared Domain base | Core / CORE_PROTECTED | PR + required validation/review | supporting material may be added without per-file registration |
 | Instance learner / Topic / Subtopic mutable state | Instance / INSTANCE_CAS | product-authorized fresh-read + CAS | deployment and learning-lineage guards where applicable |
 | Instance Evidence, execution facts, coordination events, learning handoffs | Instance / IMMUTABLE_APPEND | owning product protocol | real learner/private data stays out of Core |
 | Instance reports / selected execution projections | Instance / GENERATED_OR_PROJECTION | owning product protocol | reconcile against canonical sources |
@@ -55,7 +56,9 @@ No write is permitted until current canonical semantics determine the correct ow
 | Private Control project-design lineage, receipts, migrations, legacy collaboration history | Private Control / EXTERNAL_CONTROL | current execution authority + target rules | not ordinary Core product/runtime state |
 | unclassified new path | UNKNOWN | none until classified | fail closed |
 
-A reusable Domain directory is not classified only by its parent. Current declared Core assets are `curriculum.yaml` plus the optional probe asset named by `domains.optional_probe_file`; any other new Domain path is `UNKNOWN` until explicitly classified.
+Declare each reusable Domain base in `config/core.yaml` and keep its `curriculum.yaml` valid. Public-safe documentation under `docs/` and supporting assets within declared Domain bases may include Markdown, YAML, and JSON without per-file registration or a `document_type` for auxiliary structured files. Structural privacy checks still reject forbidden Instance or Control paths and documents, ownership keys, detectable credentials, and symlinks. The existing lost-ack evaluation archive contains synthetic test artifacts.
+
+Core validation skips local tool cache directories named `.pytest_cache`, `.ruff_cache`, `__pycache__`, and `.mypy_cache`. Keep these generated caches out of PRs. Other unknown top-level paths fail validation.
 
 ## 4. Core-change rule
 
@@ -64,10 +67,12 @@ Before proposing Core integration:
 2. fresh-read canonical Core `main` and decision-relevant product files;
 3. create a feature branch from the observed baseline;
 4. keep the change within product Core scope and use only synthetic/public-safe fixtures;
-5. run `python scripts/validate_learning_os.py . --core` and the full unit suite;
+5. run `python scripts/validate_learning_os.py . --core` and fast targeted unit tests for the affected behavior. Changes to first-use or transport behavior require the full `tests/test_first_use.py` suite locally or in CI;
 6. inspect the exact PR diff and current platform checks/reviews;
 7. merge only through the repository's protected-branch path;
 8. fresh-read merged `main`.
+
+Within an authorized task, the Agent may merge once CI is green and Codex Review has passed with no unresolved findings. Major architecture or security changes and formal releases require explicit user approval to merge.
 
 A project/session generation is neither required nor accepted as a Core mutation credential.
 
@@ -92,5 +97,7 @@ Runtime-Control is product deployment authority and stays minimal. Private Contr
 ## 8. Platform enforcement and evolution
 
 The split architecture exists so Core can use strict protected-branch governance without blocking ordinary Instance persistence. The semantic Core contract requires pull-request mutation, no force push/deletion, and the checks declared in `config/core.yaml`. Current platform settings are runtime evidence and must be fresh-checked when they matter.
+
+Ubuntu `validate` is the required PR check and runs on PRs, pushes to `main`, tag pushes, and manual `workflow_dispatch` runs. Windows validation and its `validate-windows` aggregate run on pushes to `main`, tag pushes, and manual dispatch.
 
 Add new write classes or paths only when a real product/operational need appears. Do not recreate a generic project/session workflow database inside Core. If a future collaboration mechanism has independent product/runtime value, justify it by that value rather than by continuity of a particular Agent implementation.
