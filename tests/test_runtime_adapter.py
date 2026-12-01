@@ -891,17 +891,21 @@ class GitCliProviderTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows process-tree behavior")
     def test_windows_cleanup_kills_child_after_leader_exit(self):
+        # A Windows venv launcher inserts an intermediate process. This fixture
+        # needs the Python process itself to be the leader and the child.
+        python = getattr(sys, "_base_executable", None) or sys.executable
         parent = subprocess.Popen(
             [
-                sys.executable,
+                python,
                 "-c",
                 (
-                    "import subprocess,sys;"
-                    "c=subprocess.Popen([sys.executable,'-c',"
+                    "import os,subprocess,sys;"
+                    "c=subprocess.Popen([sys.argv[1],'-c',"
                     "'import time; time.sleep(60)'],"
                     "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);"
-                    "print(c.pid,flush=True)"
+                    "print(os.getpid(),c.pid,flush=True)"
                 ),
+                python,
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -911,9 +915,10 @@ class GitCliProviderTests(unittest.TestCase):
             lambda: parent.poll() is None and parent.kill()
         )
         assert parent.stdout is not None
-        child_pid = int(parent.stdout.readline().strip())
+        leader_pid, child_pid = map(int, parent.stdout.readline().split())
         parent.stdout.close()
         parent.wait(timeout=10)
+        self.assertEqual(leader_pid, parent.pid, "fixture leader is a launcher")
         self.assertIn(
             child_pid,
             GitCliProvider._windows_descendant_pids(parent.pid),
