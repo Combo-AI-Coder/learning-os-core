@@ -334,10 +334,12 @@ class DeploymentValidationTests(unittest.TestCase):
             check_core.return_value = []
             check_instance.return_value.run.return_value = []
             self.assert_pass()
-            check_core.assert_called_once_with(self.core_root)
+            check_core.assert_called_once_with(self.core_root.resolve(strict=True))
             check_instance.assert_called_once()
             instance_root, core_root, binding = check_instance.call_args.args
-            self.assertEqual((self.instance_root, self.core_root), (instance_root, core_root))
+            # RepositorySnapshot resolves Windows short path aliases.
+            self.assertTrue(self.instance_root.samefile(instance_root))
+            self.assertTrue(self.core_root.samefile(core_root))
             self.assertIsInstance(binding, DeploymentBinding)
             check_instance.return_value.run.assert_called_once_with()
 
