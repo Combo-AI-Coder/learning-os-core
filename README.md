@@ -15,6 +15,23 @@ validator, synthetic tests, and stable reusable domain templates. It contains
 no learner state, no Evidence, no Instance or deployment authority, and no
 credentials. All test fixtures are synthetic.
 
+## Manually run the validation CI
+
+In **Actions → Validate Learning OS Core → Run workflow**, use `main` for
+the workflow itself. Leave both inputs blank to validate that run's `main`
+commit. To validate a candidate instead, enter a branch **in this repository**
+and its full, lowercase 40-character head SHA. Using the CLI:
+
+    gh workflow run validate.yml --ref main -f candidate_branch=BRANCH -f candidate_sha=FULL_COMMIT_SHA
+
+Linux and every Windows shard verify the checkout before installing or running
+candidate code. A moved branch fails rather than testing the wrong revision.
+GitHub attaches this `workflow_dispatch` run to `main`: verify the logged checkout
+SHA and result in Linux and all four Windows shards. A manual result is neither
+a `push` check for `main` nor the Ubuntu PR check (which tests the merge result).
+The Windows shards still run only on pushes to `main`, tag pushes and manual runs.
+It does not merge anything or change the Runtime-Control deployment pin.
+
 ## Offline validation and retained evidence
 
 Use Python 3.12 (the current CI baseline); the aggregate test suite also needs
