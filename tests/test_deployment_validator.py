@@ -19,11 +19,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
 from scripts.validate_learning_os import (
     DeploymentBinding,
+    DeploymentValidator,
+    Finding,
     RepositorySnapshot,
     validate_deployment,
 )
@@ -307,6 +310,69 @@ class DeploymentValidationTests(unittest.TestCase):
 
     def test_fail_core_commit_provenance_mismatch(self):
         self.assertIn("deployment.core_commit_mismatch", self.errors(core_commit="b" * 40))
+
+    def test_core_provenance_mismatch_does_not_delegate(self):
+        for override, expected in (
+            ({"core_id": CORE_ID + 1}, "deployment.core_identity"),
+            ({"core_commit": "b" * 40}, "deployment.core_commit_mismatch"),
+        ):
+            with (
+                self.subTest(expected=expected),
+                patch("scripts.validate_learning_os.validate_core") as check_core,
+                patch("scripts.validate_learning_os.InstanceValidator") as check_instance,
+            ):
+                check_core.return_value = []
+                check_instance.return_value.run.return_value = []
+                self.assertEqual({expected}, self.errors(**override))
+                self.assertEqual((0, 0), (check_core.call_count, check_instance.call_count))
+
+    def test_exact_core_provenance_still_delegates(self):
+        with (
+            patch("scripts.validate_learning_os.validate_core") as check_core,
+            patch("scripts.validate_learning_os.InstanceValidator") as check_instance,
+        ):
+            check_core.return_value = []
+            check_instance.return_value.run.return_value = []
+            self.assert_pass()
+            check_core.assert_called_once_with(self.core_root)
+            check_instance.assert_called_once()
+            instance_root, core_root, binding = check_instance.call_args.args
+            self.assertEqual((self.instance_root, self.core_root), (instance_root, core_root))
+            self.assertIsInstance(binding, DeploymentBinding)
+            check_instance.return_value.run.assert_called_once_with()
+
+    def test_non_mapping_core_section_keeps_preflight_error(self):
+        for malformed in ("not a mapping", ["synthetic section"]):
+            with (
+                self.subTest(core_section=malformed),
+                patch("scripts.validate_learning_os.validate_core") as check_core,
+                patch("scripts.validate_learning_os.InstanceValidator") as check_instance,
+            ):
+                check_core.return_value = []
+                check_instance.return_value.run.return_value = []
+                self.assertIn("deployment.section", self.errors(contract(core=malformed)))
+                self.assertEqual((0, 0), (check_core.call_count, check_instance.call_count))
+
+    def test_deployment_preflight_warning_is_not_blocking(self):
+        warning = Finding("warning", "test.preflight_warning", "<synthetic>", "synthetic warning")
+        original_check = DeploymentValidator.check_trust_boundary
+
+        def check_with_warning(validator):
+            original_check(validator)
+            validator.findings.append(warning)
+
+        self.publish()
+        with (
+            patch.object(DeploymentValidator, "check_trust_boundary", check_with_warning),
+            patch("scripts.validate_learning_os.validate_core") as check_core,
+            patch("scripts.validate_learning_os.InstanceValidator") as check_instance,
+        ):
+            check_core.return_value = []
+            check_instance.return_value.run.return_value = []
+            self.assertEqual([warning], validate_deployment(*self.snaps(), locator()))
+            check_core.assert_called_once_with(self.core_root)
+            check_instance.assert_called_once()
+            check_instance.return_value.run.assert_called_once_with()
 
     def test_fail_control_identity_mismatch(self):
         self.assertIn("deployment.control_identity", self.errors(rc_id=RC_ID + 1))
