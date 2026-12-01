@@ -32,7 +32,9 @@ jobs:
         name: Resolve manual validation target
         id: manual_target
         if: github.event_name == 'workflow_dispatch'
-        shell: python
+        # Keep candidate Python modules and executables off the verifier's lookup path.
+        working-directory: ${{ runner.temp }}
+        shell: python -I {0}
         env:
           CANDIDATE_BRANCH: ${{ inputs.candidate_branch }}
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
@@ -59,12 +61,16 @@ jobs:
       - &verify_manual_target
         name: Verify manual checkout before running repository code
         if: github.event_name == 'workflow_dispatch'
-        shell: python
+        # Keep candidate Python modules and executables off the verifier's lookup path.
+        working-directory: ${{ runner.temp }}
+        shell: python -I {0}
         env:
           EXPECTED_SHA: ${{ steps.manual_target.outputs.sha }}
         run: |
           import os, subprocess
-          actual = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          actual = subprocess.check_output(
+              ["git", "-C", os.environ["GITHUB_WORKSPACE"], "rev-parse", "HEAD"], text=True
+          ).strip()
           if actual != os.environ["EXPECTED_SHA"]:
               raise SystemExit("Branch head changed or does not match the requested SHA: " + actual)
           print("Exact validated input checkout: " + actual)

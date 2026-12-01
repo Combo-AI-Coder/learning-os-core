@@ -117,7 +117,9 @@ def check_workflow(document):
                 or steps[2].get("env") != {"EXPECTED_SHA": "${{ steps.manual_target.outputs.sha }}"}
                 or steps[3] is not setup_python):
             raise ValueError(f"Job {name} must resolve, checkout, and verify before any candidate code")
-        if any(steps[i].get("shell") != "python" or "${{" in steps[i].get("run", "")
+        if any(steps[i].get("shell") != "python -I {0}"
+               or steps[i].get("working-directory") != "${{ runner.temp }}"
+               or "${{" in steps[i].get("run", "")
                for i in (0, 2)):
             raise ValueError("Manual inputs must stay out of script source")
         for i, step in enumerate(steps):
@@ -198,7 +200,7 @@ class CIWorkflowTests(unittest.TestCase):
                     env = {**os.environ, "GITHUB_OUTPUT": str(path), "GITHUB_SHA": base_sha,
                            "GITHUB_REF": "refs/heads/" + workflow_ref, "CANDIDATE_BRANCH": branch,
                            "CANDIDATE_SHA": expected}
-                    result = subprocess.run([sys.executable, "-c", steps[0]["run"]],
+                    result = subprocess.run([sys.executable, "-I", "-c", steps[0]["run"]],
                                             cwd=tmp, env=env, capture_output=True, text=True)
                     if output is None:
                         self.assertNotEqual(result.returncode, 0)
@@ -217,9 +219,11 @@ class CIWorkflowTests(unittest.TestCase):
                            cwd=tmp, check=True)
             sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp, text=True).strip()
             for expected, success in ((sha, True), ("0" * 40, False)):
-                result = subprocess.run([sys.executable, "-c", verify], cwd=tmp,
-                                        env={**os.environ, "EXPECTED_SHA": expected},
-                                        capture_output=True, text=True)
+                with tempfile.TemporaryDirectory() as runner_temp:
+                    result = subprocess.run([sys.executable, "-I", "-c", verify], cwd=runner_temp,
+                                            env={**os.environ, "EXPECTED_SHA": expected,
+                                                 "GITHUB_WORKSPACE": tmp, "PYTHONPATH": tmp},
+                                            capture_output=True, text=True)
                 self.assertEqual(result.returncode == 0, success, result.stderr)
                 self.assertIn(sha, result.stdout if success else result.stderr)
 
