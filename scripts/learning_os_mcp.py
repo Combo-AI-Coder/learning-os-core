@@ -1,0 +1,175 @@
+"""Serve local Learning OS tools over MCP stdio."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+if __package__:
+    from .local_learning_os import LocalLearningOS, SLUG_PATTERN, schema
+else:
+    from local_learning_os import LocalLearningOS, SLUG_PATTERN, schema
+
+
+VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+TEXT = {"type": "string", "minLength": 1}
+SLUG = {"type": "string", "pattern": SLUG_PATTERN}
+BOOL = {"type": "boolean"}
+STRINGS = {"type": "array", "items": TEXT}
+OBJECT = {"type": "object"}
+LEVEL = {"type": "string", "enum": sorted(schema.CONF)}
+STATUS = {"type": "string", "enum": sorted(schema.PLANNED)}
+
+
+def _object(required=(), *, additional=False, **properties):
+    return {"type": "object", "properties": properties, "required": list(required),
+            "additionalProperties": additional}
+
+
+def _tool(name, description, input_schema):
+    return {"name": name, "description": description, "inputSchema": input_schema}
+
+
+TOOLS = [
+    _tool("list_learning_state", "List topics, subtopics, resume positions, knowledge claims, and recent evidence IDs.",
+          _object()),
+    _tool("get_learning_context", "Read a topic's canonical documents, domain knowledge, recent evidence, and teaching guidance. Selects a sole subtopic automatically.",
+          _object(("topic",), topic=SLUG, subtopic=SLUG,
+                  recent_evidence_limit={"type": "integer", "minimum": 0, "default": 10},
+                  include_teaching_guidance={**BOOL, "default": True})),
+    _tool("init_topic", "Create a topic and optional starting subtopic. Set allow_existing_topic to append a new subtopic.",
+          _object(("topic", "title", "purpose"), topic=SLUG, title=TEXT, purpose=TEXT, subtopic=SLUG,
+                  subtopic_title=TEXT, objective=TEXT, domain=SLUG, display_timezone=TEXT,
+                  milestones={"type": "array", "items": _object(("id", "title"), id=TEXT, title=TEXT, exit_criteria=STRINGS)},
+                  auto_commit=BOOL, allow_existing_topic=BOOL)),
+    _tool("save_checkpoint", "Save resume and progress fields at the revision read from list or context.",
+          _object(("topic", "subtopic", "return_point", "expected_revision"), topic=SLUG, subtopic=SLUG,
+                  expected_revision={"type": "integer", "minimum": 1},
+                  return_point={"anyOf": [TEXT, _object(("focus",), focus=TEXT, kind=TEXT, milestone=TEXT)]},
+                  ready_next=STRINGS, current_milestone={"anyOf": [TEXT, STRINGS]},
+                  milestone_updates={"type": "object", "additionalProperties": {
+                      "anyOf": [STATUS, _object(status=STATUS, additional=True)],
+                  }},
+                  blockers={"type": "array", "items": {"anyOf": [TEXT, OBJECT]}}, auto_commit=BOOL)),
+    _tool("record_evidence", "Append an immutable observation. Supply a concept to target a capability, and an assistance note if relevant.",
+          _object(("topic", "subtopic", "summary"), topic=SLUG, subtopic=SLUG, summary=TEXT, kind=TEXT,
+                  direction={"type": "string", "enum": sorted(schema.EDIR), "default": "support"},
+                  diagnosticity=LEVEL, novelty=LEVEL, confidence=LEVEL, domain=SLUG, concept=TEXT,
+                  capability=TEXT, objective=TEXT, assistance=TEXT, auto_commit=BOOL)),
+    _tool("reconcile_knowledge", "Update a capability claim with evidence that targets it and matches the cited direction. An empty reference list clears that side, while omission keeps existing references.",
+          _object(("domain", "concept", "capability", "state", "confidence", "basis_summary"),
+                  domain=SLUG, concept=TEXT, capability=TEXT,
+                  state={"type": "string", "enum": sorted(schema.CAP)}, confidence=LEVEL, basis_summary=TEXT,
+                  expected_revision={"type": "integer", "minimum": 0, "description": "Use 0 to require a new knowledge file."},
+                  support_evidence_refs=STRINGS, challenge_evidence_refs=STRINGS, auto_commit=BOOL)),
+]
+TOOL_PROPERTIES = {tool["name"]: tool["inputSchema"]["properties"] for tool in TOOLS}
+
+
+def _call(engine, params, auto_commit):
+    try:
+        name = params.get("name")
+        if not isinstance(name, str) or name not in TOOL_PROPERTIES:
+            raise ValueError(f"Unknown tool: {name!r}")
+        arguments = params.get("arguments", {})
+        if not isinstance(arguments, dict):
+            raise ValueError("Tool arguments must be an object")
+        properties = TOOL_PROPERTIES[name]
+        for key, value in arguments.items():
+            if properties.get(key, {}).get("type") == "boolean" and type(value) is not bool:
+                raise ValueError(f"{key} must be a boolean")
+        if "auto_commit" in properties:
+            arguments = {"auto_commit": auto_commit, **arguments}
+        result = getattr(engine, name)(**arguments)
+        return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, allow_nan=False)}]}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
+        return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
+
+
+def _error(request_id, code, message):
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
+
+
+def _respond(request, engine, auto_commit):
+    if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
+        return _error(None, -32600, "Invalid Request")
+    method = request.get("method")
+    if not isinstance(method, str):
+        return _error(None, -32600, "Invalid Request")
+    if "id" not in request:
+        return None  # Includes notifications/initialized.
+    request_id = request["id"]
+    if type(request_id) not in (str, int):
+        return _error(None, -32600, "Invalid Request ID")
+    params = request.get("params", {})
+    if not isinstance(params, dict):
+        return _error(request_id, -32602, "Invalid params")
+    if method == "initialize":
+        requested = params.get("protocolVersion")
+        result = {"protocolVersion": requested if requested in VERSIONS else VERSIONS[0],
+                  "capabilities": {"tools": {}}, "serverInfo": {"name": "learning-os-local", "version": "0.1.0"}}
+    elif method == "ping":
+        result = {}
+    elif method == "tools/list":
+        result = {"tools": TOOLS}
+    elif method == "tools/call":
+        result = _call(engine, params, auto_commit)
+    else:
+        return _error(request_id, -32601, "Method not found")
+    return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+
+def _read_payload(source, line, framed):
+    if not framed:
+        return line
+    lengths = []
+    while line.strip():
+        name, _, value = line.partition(b":")
+        if name.lower() == b"content-length":
+            lengths.append(value.strip())
+        line = source.readline()
+    if len(lengths) != 1 or not lengths[0].isdigit():
+        raise ValueError("Invalid Content-Length")
+    size = int(lengths[0])
+    payload = source.read(size)
+    if len(payload) != size:
+        raise ValueError("Incomplete Content-Length payload")
+    return payload
+
+
+def serve(engine, source, sink, *, auto_commit=False):
+    for line in iter(source.readline, b""):
+        if not line.strip():
+            continue
+        framed = line.lower().startswith((b"content-length:", b"content-type:"))
+        try:
+            request = json.loads(_read_payload(source, line, framed).decode("utf-8"))
+        except (ValueError, OverflowError, RecursionError):
+            response = _error(None, -32700, "Parse error")
+        else:
+            response = _respond(request, engine, auto_commit)
+        if response is None:
+            continue
+        payload = json.dumps(response, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+        if framed:
+            sink.write(f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii") + payload)
+        else:
+            sink.write(payload + b"\n")
+        sink.flush()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--instance", type=Path, default=os.environ.get("LEARNING_OS_INSTANCE_DIR") or None)
+    parser.add_argument("--auto-commit", action="store_true", help="Commit write tools' changed files in Git")
+    args = parser.parse_args(argv)
+    if args.instance is None:
+        parser.error("provide --instance or set LEARNING_OS_INSTANCE_DIR")
+    serve(LocalLearningOS(args.instance), sys.stdin.buffer, sys.stdout.buffer, auto_commit=args.auto_commit)
+
+
+if __name__ == "__main__":
+    main()
