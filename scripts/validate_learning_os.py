@@ -895,9 +895,11 @@ class InstanceValidator:
     def error(self,c,p,m): self.findings.append(Finding("error",c,p,m))
     def enum(self,p,f,v,a):
         if v not in a: self.error("enum.invalid",p,f"{f}={v!r} not in {sorted(a)}")
-    def run(self):
+    def run(self, *, local=False):
         if not self.root.is_dir(): self.error("instance.snapshot",".","instance snapshot root is not a directory"); return self.findings
-        self.scan_top(); self.collect(); self.load_binding(); self.load_core()
+        self.scan_top(); self.collect()
+        if not local: self.load_binding()
+        self.load_core()
         self.check_documents(); self.build_curricula(); self.check_instance_config()
         self.structural(); self.refs(); self.sequence(); self.authority(); self.weekly(); self.provenance()
         return self.findings

@@ -117,6 +117,12 @@ update a mergeable Draft PR for dual-platform CI. GitHub does not run
 The source-contract tests in `tests/test_ci_workflow.py` guard the trigger mapping
 and workflow structure.
 
+## Local Learning OS
+
+For local learning, the CLI and stdio MCP server work directly with an Instance
+directory. See the [local Learning OS quickstart](docs/local-mcp-quickstart.md)
+to create an Instance, resume a topic, or connect an MCP client.
+
 ## Thin reference host
 
 The development reference host façade in `scripts/reference_host.py` exposes
