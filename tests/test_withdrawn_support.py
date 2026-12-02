@@ -3,12 +3,16 @@ import copy
 import hashlib
 import json
 from pathlib import Path
+import tempfile
 import unittest
 from unittest import mock
 
 import yaml
 
+from scripts.reference_host import ReferenceLearningHost
+from scripts.runtime_broker import DeploymentWriteGate
 from tests.host_replay_compatibility import assert_v3_replay, historical_source_path
+from tests.test_runtime_broker import BrokerProvider
 
 from tests.withdrawn_support_fixture import (
     FIXTURES, ROOT, CASES, WithdrawalJourney, packet, inputs, digest,
@@ -166,6 +170,84 @@ class WithdrawnSupportTests(unittest.TestCase):
                 before = {p: b for p, b in journey.before.items() if p.startswith('evidence/')}
                 after = {p: b for p, b in journey.provider.docs.items() if p.startswith('evidence/')}
                 self.assertEqual(before, after)
+
+    def test_repeated_recovers_frozen_revision_read_only(self):
+        # Seed a successor from the saved result, not from another producer replay.
+        rows = [
+            row for row in read('mechanical-replay.json')
+            if (row['consumer_id'], row['case_id']) == ('boundaries', 'repeated')
+        ]
+        self.assertEqual(1, len(rows))
+        documents = rows[0]['result_documents']
+        self.assertEqual(4, len(documents))
+        contents = {row['path']: row['content'] for row in documents}
+        self.assertEqual(
+            {READ_PATH, PERFORMANCE_PATH, REPORT_PATH, 'evidence/evi-report-006.yaml'},
+            set(contents),
+        )
+        # Use the original Evidence inputs, not the recovered result, as the oracle.
+        expected_evidence, _ = inputs('repeated')
+        self.assertCountEqual(
+            expected_evidence,
+            [yaml.safe_load(text) for path, text in contents.items() if path.startswith('evidence/')],
+            'a restatement is not a new performance',
+        )
+        knowledge = yaml.safe_load(contents[READ_PATH])
+        self.assertEqual(3, knowledge['revision'])
+        capabilities = knowledge['concepts']['token-identity']['capabilities']
+        self.assertEqual({'label_recall'}, set(capabilities))
+        self.assertEqual(
+            {'support': [PERFORMANCE_ID], 'challenge': []},
+            capabilities['label_recall']['evidence_refs'],
+            'a restatement is not a second Knowledge support or challenge',
+        )
+
+        # Historical replay tokens are fixture placeholders, not transferable.
+        blobs = {}
+        for path, content in contents.items():
+            raw = content.encode('utf-8')
+            blobs[path] = hashlib.sha1(f'blob {len(raw)}\0'.encode('ascii') + raw).hexdigest()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        (root / 'control').mkdir()
+        provider = BrokerProvider(root / 'control', root / 'instance')
+        provider.set_branch_registry(role='main', subtopic='unit')
+        provider.docs.update(contents)
+        provider.blobs.update(blobs)
+        before = provider.docs.copy(), provider.blobs.copy(), provider.instance_head
+
+        class FrozenRecovery(WithdrawalJourney):
+            def __init__(self):
+                self.temporary, self.provider = temporary, provider
+                self.gate, self.hosts = DeploymentWriteGate(), []
+
+        with FrozenRecovery() as journey:
+            with mock.patch.object(
+                ReferenceLearningHost, 'invoke', autospec=True,
+                side_effect=ReferenceLearningHost.invoke,
+            ) as invoke:
+                recovered = journey.recover()
+
+            requests = [call.args[1] for call in invoke.call_args_list]
+            self.assertEqual(
+                ['discover_learning_evidence', 'read_learning_context', 'read_learning_context'],
+                [request['operation'] for request in requests],
+            )
+            self.assertEqual({}, requests[0]['arguments'])
+            self.assertEqual([READ_PATH], requests[1]['arguments']['required_paths'])
+            self.assertCountEqual(contents, requests[2]['arguments']['required_paths'])
+            self.assertCountEqual(recovered, [
+                {'path': path, 'content': content, 'version_token': blobs[path]}
+                for path, content in contents.items()
+            ])
+            self.assertEqual(before, (provider.docs, provider.blobs, provider.instance_head))
+            self.assertFalse(any(call[0] in {'create', 'update'} for call in provider.calls))
+            self.assertEqual(
+                {provider.instance_head}, {call[2] for call in provider.calls if call[0] == 'snapshot_read'},
+            )
+            self.assertEqual(1, len(journey.hosts))
+            self.assertTrue(journey.hosts[0]._closed)
 
     def test_missing_or_duplicate_replay_rows_cannot_skip_verification(self):
         original = read
