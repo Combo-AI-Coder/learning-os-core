@@ -45,8 +45,9 @@ TOOLS = [
                   subtopic_title=TEXT, objective=TEXT, domain=SLUG, display_timezone=TEXT,
                   milestones={"type": "array", "items": _object(("id", "title"), id=TEXT, title=TEXT, exit_criteria=STRINGS)},
                   auto_commit=BOOL, allow_existing_topic=BOOL)),
-    _tool("save_checkpoint", "Save the subtopic's resume focus and optional progress changes. Omitted fields keep their values.",
-          _object(("topic", "subtopic", "return_point"), topic=SLUG, subtopic=SLUG,
+    _tool("save_checkpoint", "Save resume and progress fields at the revision read from list or context.",
+          _object(("topic", "subtopic", "return_point", "expected_revision"), topic=SLUG, subtopic=SLUG,
+                  expected_revision={"type": "integer", "minimum": 1},
                   return_point={"anyOf": [TEXT, _object(("focus",), focus=TEXT, kind=TEXT, milestone=TEXT)]},
                   ready_next=STRINGS, current_milestone={"anyOf": [TEXT, STRINGS]},
                   milestone_updates={"type": "object", "additionalProperties": {
@@ -58,10 +59,11 @@ TOOLS = [
                   direction={"type": "string", "enum": sorted(schema.EDIR), "default": "support"},
                   diagnosticity=LEVEL, novelty=LEVEL, confidence=LEVEL, domain=SLUG, concept=TEXT,
                   capability=TEXT, objective=TEXT, assistance=TEXT, auto_commit=BOOL)),
-    _tool("reconcile_knowledge", "Update a capability claim using existing evidence IDs. An empty reference list clears that side, while omission keeps existing references.",
+    _tool("reconcile_knowledge", "Update a capability claim with evidence that targets it and matches the cited direction. An empty reference list clears that side, while omission keeps existing references.",
           _object(("domain", "concept", "capability", "state", "confidence", "basis_summary"),
                   domain=SLUG, concept=TEXT, capability=TEXT,
                   state={"type": "string", "enum": sorted(schema.CAP)}, confidence=LEVEL, basis_summary=TEXT,
+                  expected_revision={"type": "integer", "minimum": 0, "description": "Use 0 to require a new knowledge file."},
                   support_evidence_refs=STRINGS, challenge_evidence_refs=STRINGS, auto_commit=BOOL)),
 ]
 TOOL_PROPERTIES = {tool["name"]: tool["inputSchema"]["properties"] for tool in TOOLS}

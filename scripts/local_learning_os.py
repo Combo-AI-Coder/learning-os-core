@@ -276,6 +276,7 @@ class LocalLearningOS:
                 point = (state.get("resume") or {}).get("return_point")
                 subtopics.append(dict(
                     subtopic=subtopic, title=definition.get("title"), lifecycle=definition.get("lifecycle"),
+                    progress_revision=state["revision"],
                     current_milestone=(state.get("current") or {}).get("milestone", []),
                     return_point=point, focus=point.get("focus") if isinstance(point, dict) else point,
                 ))
@@ -442,9 +443,11 @@ class LocalLearningOS:
             return self._result(documents, f"Initialize Learning OS {subtopic or topic}", auto_commit,
                                 topic=topic, subtopic=subtopic)
 
-    def save_checkpoint(self, topic, subtopic, *, return_point, ready_next=None,
+    def save_checkpoint(self, topic, subtopic, *, return_point, expected_revision: int, ready_next=None,
                         current_milestone=None, milestone_updates=None, blockers=None, auto_commit=False):
-        """Update resume and milestone fields while retaining other progress state."""
+        """Update resume and milestone fields at the expected progress revision."""
+        if type(expected_revision) is not int or expected_revision < 1:
+            raise ValueError("expected_revision must be a positive integer")
         relative = f"{self._subtopic_path(topic, subtopic)}/progress.yaml"
         if isinstance(return_point, str):
             return_point = {"focus": return_point}
@@ -458,7 +461,11 @@ class LocalLearningOS:
         if milestone_updates is not None and not isinstance(milestone_updates, dict):
             raise ValueError("milestone_updates must be a mapping")
         with self._write_lock():
-            progress = _advance(self._read(relative), datetime.now(UTC))
+            progress = self._read(relative)
+            revision = progress["revision"]
+            if revision != expected_revision:
+                raise ValueError(f"Stale progress revision: expected {expected_revision}, found {revision}")
+            progress = _advance(progress, datetime.now(UTC))
             milestones = progress["milestones"]
             point_milestone = return_point.get("milestone")
             if "milestone" in return_point and _text(point_milestone, "return_point.milestone") not in milestones:
@@ -542,8 +549,11 @@ class LocalLearningOS:
                                 evidence_id=evidence_id)
 
     def reconcile_knowledge(self, domain, concept, capability, *, state, confidence, basis_summary,
-                            support_evidence_refs=None, challenge_evidence_refs=None, auto_commit=False):
-        """Update one durable capability judgment and check its evidence references."""
+                            support_evidence_refs=None, challenge_evidence_refs=None,
+                            expected_revision: int | None = None, auto_commit=False):
+        """Update a capability judgment, optionally requiring a domain revision (0 for a new file)."""
+        if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 0):
+            raise ValueError("expected_revision must be a nonnegative integer")
         relative = f"learner/knowledge/{_slug(domain, 'domain')}.yaml"
         concept, capability = _text(concept, "concept"), _text(capability, "capability")
         _enum(state, "state", schema.CAP)
@@ -552,6 +562,9 @@ class LocalLearningOS:
         with self._write_lock():
             now = datetime.now(UTC)
             previous = self._read(relative, optional=True)
+            revision = 0 if previous is None else previous["revision"]
+            if expected_revision is not None and revision != expected_revision:
+                raise ValueError(f"Stale knowledge revision: expected {expected_revision}, found {revision}")
             document = (_document("learner_knowledge", now, domain=domain, concepts={}) if previous is None
                         else _advance(previous, now))
             document["concepts"] = concepts = document.get("concepts") or {}
@@ -559,14 +572,34 @@ class LocalLearningOS:
             record["capabilities"] = claims = record.get("capabilities") or {}
             claim = claims.setdefault(capability, {})
             claim["evidence_refs"] = refs = claim.get("evidence_refs") or {}
+            expected_target = dict(type="capability", domain=domain, concept=concept, capability=capability)
             for side, values in (("support", support_evidence_refs), ("challenge", challenge_evidence_refs)):
+                previous_refs = refs.get(side) or []
                 if values is None:
-                    values = refs.get(side) or []
+                    values = previous_refs
                 refs[side] = list(dict.fromkeys(_strings(values, f"{side}_evidence_refs")))
-            for evidence_id in set(refs["support"]) | set(refs["challenge"]):
-                if (evidence_id in {".", ".."} or any(char in evidence_id for char in "/\\:\x00")
-                        or self._read(f"evidence/{evidence_id}.yaml", optional=True) is None):
-                    raise ValueError(f"Unknown evidence ID: {evidence_id}")
+                previous_ids = set(previous_refs)
+                for evidence_id in refs[side]:
+                    if evidence_id in {".", ".."} or any(char in evidence_id for char in "/\\:\x00"):
+                        raise ValueError(f"Unknown evidence ID: {evidence_id}")
+                    evidence = self._read(f"evidence/{evidence_id}.yaml", optional=True)
+                    if evidence is None:
+                        raise ValueError(f"Unknown evidence ID: {evidence_id}")
+                    if evidence_id in previous_ids:
+                        continue
+                    targets = evidence.get("targets")
+                    if not isinstance(targets, list) or not any(
+                        isinstance(target, dict)
+                        and all(target.get(key) == value for key, value in expected_target.items())
+                        for target in targets
+                    ):
+                        raise ValueError(
+                            f"Evidence {evidence_id!r} does not exactly target {domain}/{concept}/{capability}"
+                        )
+                    interpretation = evidence.get("interpretation")
+                    direction = interpretation.get("direction") if isinstance(interpretation, dict) else None
+                    if direction != side:
+                        raise ValueError(f"Evidence {evidence_id!r} direction {direction!r} cannot populate {side}")
             claim.update(state=state, confidence=confidence, basis_summary=basis_summary, updated_at=now.isoformat())
             documents = {relative: document}
             self._save(documents, replace=relative if previous is not None else None)

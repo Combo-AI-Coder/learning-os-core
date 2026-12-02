@@ -12,15 +12,20 @@ Run these from the Core checkout. The example uses synthetic learning data.
 python scripts/los_cli.py --instance /path/to/instance init-topic geometry "Geometry" "Explain geometric relationships" --subtopic triangles --domain geometry
 python scripts/los_cli.py --instance /path/to/instance list --json
 python scripts/los_cli.py --instance /path/to/instance context geometry
-python scripts/los_cli.py --instance /path/to/instance checkpoint geometry triangles --return-point "Compare two similar triangles"
+python scripts/los_cli.py --instance /path/to/instance checkpoint geometry triangles --expected-revision 1 --return-point "Compare two similar triangles"
 python scripts/los_cli.py --instance /path/to/instance evidence geometry triangles "Explained why corresponding angles match" --concept similarity --assistance "Used a diagram"
 python scripts/los_cli.py --instance /path/to/instance knowledge geometry similarity explanation --state provisional --confidence medium --basis-summary "Explained one example"
 python scripts/los_cli.py --instance /path/to/instance validate
 ```
 
-Use `--support-evidence-refs '["EVIDENCE_ID"]'` on `knowledge` to cite the ID
-returned by `evidence`. Use `init-topic --allow-existing-topic --subtopic NEW_ID`
-with the topic, title, and purpose arguments to add another subtopic.
+For each checkpoint, use the revision from `list` or `context`. If the revision
+is stale, reload progress before saving again. Use `--support-evidence-refs '["EVIDENCE_ID"]'`
+on `knowledge` to cite the ID returned by `evidence`. New citations must match
+the domain, concept, capability, and cited direction. `knowledge` also accepts
+`--expected-revision`, with `0` for a new domain knowledge file.
+
+Use `init-topic --allow-existing-topic --subtopic NEW_ID` with the topic, title,
+and purpose arguments to add another subtopic.
 `LEARNING_OS_INSTANCE_DIR` can supply the Instance path for either entry point.
 
 ## MCP clients

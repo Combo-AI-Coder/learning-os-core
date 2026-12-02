@@ -45,6 +45,7 @@ def _parser():
     init.add_argument("--allow-existing-topic", action="store_true")
 
     checkpoint = command("checkpoint", "save_checkpoint", "Save resume and progress fields", "topic", "subtopic")
+    checkpoint.add_argument("--expected-revision", type=int, required=True, help="Current subtopic progress revision")
     point = checkpoint.add_mutually_exclusive_group(required=True)
     point.add_argument("--return-point", metavar="FOCUS")
     point.add_argument("--return-point-json", dest="return_point", type=json.loads, metavar="JSON")
@@ -65,6 +66,7 @@ def _parser():
     knowledge.add_argument("--state", choices=sorted(schema.CAP), required=True)
     knowledge.add_argument("--confidence", choices=sorted(schema.CONF), required=True)
     knowledge.add_argument("--basis-summary", required=True)
+    knowledge.add_argument("--expected-revision", type=int, help="Current domain knowledge revision (0 for a new file)")
     for side in ("support", "challenge"):
         knowledge.add_argument(f"--{side}-evidence-refs", type=json.loads, metavar="JSON")
     command("validate", "validate_instance_local", "Validate against the local Core")
