@@ -35,6 +35,65 @@ def _frame(payload, framed):
 
 
 class LearningOSMCPTest(unittest.TestCase):
+    def test_authored_milestones_survive_cli_and_mcp_restarts(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ref = dict(type="curriculum_node", domain="modern-language-models", id="training.pretraining")
+        basis = {"method": "held-out comparison", "criterion": "justify the loss ordering"}
+        milestone = dict(id="compare", title="Compare losses", curriculum_refs=[ref], completion_basis=basis)
+
+        def mcp(request):
+            reply = subprocess.run([sys.executable, "-X", "utf8", str(SERVER), "--instance", str(root)],
+                                   input=json.dumps(request) + "\n", encoding="utf-8",
+                                   capture_output=True, check=True, timeout=15)
+            return json.loads(reply.stdout)["result"]
+
+        def call(name, **args):
+            reply = mcp(_request("tools/call", 1, name=name, arguments=args))
+            self.assertFalse(reply.get("isError"), reply)
+            return json.loads(reply["content"][0]["text"])
+
+        def cli(*args):
+            reply = subprocess.run([sys.executable, "-X", "utf8", str(SERVER.with_name("los_cli.py")),
+                                    "--instance", str(root), "--json", *args],
+                                   encoding="utf-8", capture_output=True, check=True, timeout=15)
+            return json.loads(reply.stdout)
+
+        tools = mcp(_request("tools/list", 1))["tools"]
+        schema = next(t["inputSchema"] for t in tools if t["name"] == "init_topic")
+        fields = schema["properties"]["milestones"]["items"]["properties"]
+        self.assertIn({"type": "object"}, fields["completion_basis"]["anyOf"])
+        reference = fields["curriculum_refs"]["items"]
+        self.assertCountEqual(reference["required"], ref)
+        self.assertEqual(reference["properties"]["type"]["const"], ref["type"])
+        self.assertFalse(reference["additionalProperties"])
+
+        for writer in ("cli", "mcp"):
+            with self.subTest(writer=writer):
+                topic = "predictions-" + writer
+                if writer == "cli":
+                    cli("init-topic", topic, "Predictions", "Compare losses", "--subtopic", "loss",
+                        "--milestones", json.dumps([milestone]))
+                    context = call("get_learning_context", topic=topic, subtopic="loss")
+                else:
+                    call("init_topic", topic=topic, title="Predictions", purpose="Compare losses",
+                         subtopic="loss", milestones=[milestone])
+                    context = cli("context", topic, "loss")
+                parent, = context["topic_plan"]["plan"]["milestones"]
+                unit, = context["subtopic_plan"]["plan"]["milestones"]
+                self.assertEqual(parent["completion_basis"], basis)
+                self.assertNotIn("curriculum_refs", parent)
+                self.assertEqual(unit["curriculum_refs"], [ref])
+                self.assertNotIn("completion_basis", unit)
+                asset, = context["curriculum_assets"]
+                self.assertEqual(asset["reference_id"], ref["id"])
+                self.assertEqual(asset["node_id"], ref["id"])
+                self.assertEqual(asset["curriculum_path"], "domains/modern-language-models/curriculum.yaml")
+                curriculum = yaml.safe_load((SERVER.parents[1] / asset["curriculum_path"]).read_text(encoding="utf-8"))
+                self.assertTrue(any(edge["from"] == "probability.logits_softmax_cross_entropy"
+                                    and edge["to"] == asset["node_id"] and edge["relation"] == "requires"
+                                    for edge in curriculum["edges"]))
+        self.assertTrue(cli("validate")["ok"])
+
     def exchange(self, framed):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         root = str(Path(directory) / "instance")

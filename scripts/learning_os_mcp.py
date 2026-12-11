@@ -33,6 +33,15 @@ def _tool(name, description, input_schema):
     return {"name": name, "description": description, "inputSchema": input_schema}
 
 
+MILESTONE = _object(
+    ("id", "title"), id=TEXT, title=TEXT, exit_criteria=STRINGS,
+    completion_basis={"anyOf": [TEXT, OBJECT], "description": "Completion basis for a new Topic Plan."},
+    curriculum_refs={"type": "array", "description": "Curriculum links for a Subtopic Plan. Requires subtopic.",
+                     "items": _object(("type", "domain", "id"), type={"const": "curriculum_node"},
+                                      domain=SLUG, id=TEXT)},
+)
+
+
 TOOLS = [
     _tool("list_learning_state", "List topics, subtopics, resume positions, knowledge claims, and recent evidence IDs.",
           _object()),
@@ -45,11 +54,18 @@ TOOLS = [
                                           "description": "Use when selecting a probe for a referenced Core node."})),
     _tool("read_evidence", "Read one exact Evidence ID across topics in this Instance. An absent ID returns found=false.",
           _object(("evidence_id",), evidence_id=TEXT)),
-    _tool("init_topic", "Create a topic and optional starting subtopic. Set allow_existing_topic to append a new subtopic.",
+    _tool("init_topic", "Create a topic and optional starting subtopic. Appending with allow_existing_topic "
+          "adds a unit under the existing Topic Plan revision.",
           _object(("topic", "title", "purpose"), topic=SLUG, title=TEXT, purpose=TEXT, subtopic=SLUG,
-                  subtopic_title=TEXT, objective=TEXT, domain=SLUG, display_timezone=TEXT,
-                  milestones={"type": "array", "items": _object(("id", "title"), id=TEXT, title=TEXT, exit_criteria=STRINGS)},
-                  auto_commit=BOOL, allow_existing_topic=BOOL)),
+                  subtopic_title={**TEXT, "description": "Title for the supplied subtopic."},
+                  objective=TEXT, domain=SLUG, display_timezone=TEXT,
+                  milestones={"type": "array", "items": MILESTONE},
+                  auto_commit=BOOL, allow_existing_topic=BOOL) | {
+                      "dependentRequired": {"subtopic_title": ["subtopic"]},
+                      "if": {"required": ["milestones"],
+                             "properties": {"milestones": {"contains": {"required": ["curriculum_refs"]}}}},
+                      "then": {"required": ["subtopic"]},
+                  }),
     _tool("save_checkpoint", "Save resume and progress fields at the revision read from list or context.",
           _object(("topic", "subtopic", "return_point", "expected_revision"), topic=SLUG, subtopic=SLUG,
                   expected_revision={"type": "integer", "minimum": 1},
@@ -90,6 +106,8 @@ def _call(engine, params, auto_commit):
             raise ValueError("Tool arguments must be an object")
         properties = TOOL_PROPERTIES[name]
         for key, value in arguments.items():
+            if name == "init_topic" and key in properties and value is None:
+                raise ValueError(f"{key} must be a {properties[key]['type']}")
             if properties.get(key, {}).get("type") == "boolean" and type(value) is not bool:
                 raise ValueError(f"{key} must be a boolean")
         if "auto_commit" in properties:

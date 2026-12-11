@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, date, datetime
 from hashlib import sha256
+import json
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -22,6 +23,7 @@ else:
 
 
 SLUG_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
+_DEFAULT_MILESTONES = object()
 TEACHING_GUIDANCE = (
     "Orient the learner in the system, explain why this step matters, and connect it to established knowledge.",
     "Introduce missing dependencies, describe a minimal black-box interface, or defer the step.",
@@ -144,24 +146,62 @@ def _start_result(topic, subtopic, milestones):
     )
 
 
-def _planned_milestones(value, title):
-    if value is None:
-        value = [{"id": "start", "title": title}]
+def _completion_basis(value):
+    if not isinstance(value, dict):
+        return _text(value, "completion_basis (text or object)")
+    try:
+        json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("completion_basis must be a JSON object or nonblank text") from exc
+    return value
+
+
+def _curriculum_refs(value):
+    if not isinstance(value, list):
+        raise ValueError("curriculum_refs must be a list of curriculum_node references")
+    for index, ref in enumerate(value):
+        label = f"curriculum_refs[{index}]"
+        if not isinstance(ref, dict) or ref.keys() != {"type", "domain", "id"}:
+            raise ValueError(f"{label} must contain exactly type, domain and id")
+        _enum(ref["type"], f"{label}.type", {"curriculum_node"})
+        _slug(ref["domain"], f"{label}.domain")
+        _text(ref["id"], f"{label}.id")
+    return value
+
+
+def _planned_milestones(value, *, new_topic, subtopic, objective):
     if not isinstance(value, list):
         raise ValueError("milestones must be a list of mappings")
-    milestones = {}
+    seen = set()
+    topic_milestones = []
+    unit_milestones = []
     for item in value:
         if not isinstance(item, dict):
             raise ValueError("Each milestone must be a mapping")
         key = _text(item.get("id"), "milestone id")
-        if key in milestones:
+        if key in seen:
             raise ValueError(f"Duplicate milestone: {key}")
-        milestones[key] = {
+        seen.add(key)
+        unknown = item.keys() - {"id", "title", "exit_criteria", "completion_basis", "curriculum_refs"}
+        if unknown:
+            raise ValueError(f"Unsupported milestone field(s): {', '.join(sorted(unknown))}")
+        common = {
             "id": key,
             "title": _text(item.get("title"), "milestone title"),
             "exit_criteria": _strings(item.get("exit_criteria", []), "exit_criteria"),
         }
-    return list(milestones.values())
+        if "completion_basis" in item and not new_topic:
+            raise ValueError("completion_basis belongs to the Topic Plan and cannot be supplied on append")
+        if "curriculum_refs" in item and subtopic is None:
+            raise ValueError("curriculum_refs requires a subtopic")
+        if new_topic:
+            milestone = dict(common, objective=objective, suggested_subtopic=subtopic)
+            if "completion_basis" in item:
+                milestone["completion_basis"] = _completion_basis(item["completion_basis"])
+            topic_milestones.append(milestone)
+        if subtopic is not None:
+            unit_milestones.append(dict(common, curriculum_refs=_curriculum_refs(item.get("curriculum_refs", []))))
+    return topic_milestones, unit_milestones
 
 
 def _probe_pointers(core_root, directory, filename):
@@ -464,6 +504,13 @@ class LocalLearningOS:
         result = dict(topic=topic, goal=goal, topic_plan=plan, topic_progress=self._read(f"{base}/progress.yaml"))
         plans = [plan]
         units = self._subtopics(base) if subtopic is None else [subtopic]
+        if subtopic is None and units:
+            suggestions = {unit: [] for unit in units}
+            for milestone in plan["plan"].get("milestones") or []:
+                suggestion = milestone.get("suggested_subtopic")
+                if isinstance(suggestion, str) and suggestion in suggestions and isinstance(milestone.get("id"), str):
+                    suggestions[suggestion].append(milestone["id"])
+            result["suggested_by_topic_milestones"] = suggestions
         if subtopic is None and len(units) == 1:
             subtopic = units[0]
         definitions = [self._read(f"{self._subtopic_path(topic, unit)}/definition.yaml") for unit in units]
@@ -505,20 +552,21 @@ class LocalLearningOS:
         return _json_data(result)
 
     def init_topic(self, topic, title, purpose, *, subtopic=None, subtopic_title=None,
-                   objective=None, milestones=None, domain=None, display_timezone="UTC",
+                   objective=None, milestones=_DEFAULT_MILESTONES, domain=None, display_timezone="UTC",
                    auto_commit=False, allow_existing_topic=False):
         """Initialize a topic, or append a subtopic with explicit opt-in."""
         base = self._topic_path(topic)
         unit = None if subtopic is None else self._subtopic_path(topic, subtopic)
         title, purpose = _text(title, "title"), _text(purpose, "purpose")
         objective = purpose if objective is None else _text(objective, "objective")
+        if subtopic_title is not None and unit is None:
+            raise ValueError("subtopic_title requires a subtopic")
         unit_title = title if subtopic_title is None else _text(subtopic_title, "subtopic_title")
         if domain is not None:
             _slug(domain, "domain")
         timezone = _text(display_timezone, "display_timezone")
-        planned = _planned_milestones(milestones, unit_title if unit else title)
-        sequence = [item["id"] for item in planned]
-        statuses = {key: {"status": "planned"} for key in sequence}
+        if milestones is _DEFAULT_MILESTONES:
+            milestones = [{"id": "start", "title": unit_title}]
 
         with self._write_lock():
             now = datetime.now(UTC)
@@ -528,6 +576,11 @@ class LocalLearningOS:
                 raise ValueError(f"Topic already exists: {topic}")
             if unit and self._path(f"{unit}/definition.yaml").exists():
                 raise ValueError(f"Subtopic already exists: {subtopic}")
+            topic_milestones, unit_milestones = _planned_milestones(
+                milestones, new_topic=existing is None, subtopic=subtopic, objective=objective,
+            )
+            sequence = [item["id"] for item in unit_milestones or topic_milestones]
+            statuses = {key: {"status": "planned"} for key in sequence}
             if self._read("config/instance.yaml", optional=True) is None:
                 core = _read_yaml(self.core_root / "config/core.yaml")
                 documents["config/instance.yaml"] = _document(
@@ -540,7 +593,7 @@ class LocalLearningOS:
                 documents[f"{base}/plan.yaml"] = _document("topic_plan", now, topic=topic, plan=dict(
                     status="provisional", intake={"status": "sufficient", "gaps": []},
                     based_on={"goal_revision": 1, "curricula": []},
-                    milestones=[dict(item, objective=objective, suggested_subtopic=subtopic) for item in planned],
+                    milestones=topic_milestones,
                     suggested_sequence=sequence, replanning_triggers=[],
                 ))
                 documents[f"{base}/progress.yaml"] = _document(
@@ -553,7 +606,7 @@ class LocalLearningOS:
             if unit:
                 documents[f"{unit}/plan.yaml"] = _document("subtopic_plan", now, topic=topic, subtopic=subtopic,
                     plan=dict(status="provisional", based_on={"topic_plan_revision": topic_plan_revision, "curricula": []},
-                              objective=objective, milestones=[dict(item, curriculum_refs=[]) for item in planned],
+                              objective=objective, milestones=unit_milestones,
                               suggested_sequence=sequence),
                 )
                 documents[f"{unit}/progress.yaml"] = _document(
@@ -582,8 +635,15 @@ class LocalLearningOS:
                     resume["primary_subtopic"] = subtopic
                 documents[replace] = progress
             self._save(documents, replace=replace)
+            start = _start_result(topic, subtopic, unit_milestones)
+            if existing is not None:
+                start["message"] = (
+                    f"Added {subtopic}. The Topic Plan stays at revision {topic_plan_revision}. "
+                    f"The unit milestones are in its Subtopic Plan. Read context {topic} {subtopic} "
+                    "(MCP: get_learning_context with topic and subtopic)."
+                )
             return self._result(documents, f"Initialize Learning OS {subtopic or topic}", auto_commit,
-                                topic=topic, subtopic=subtopic, **_start_result(topic, subtopic, planned))
+                                topic=topic, subtopic=subtopic, **start)
 
     def save_checkpoint(self, topic, subtopic, *, return_point, expected_revision: int, ready_next=None,
                         current_milestone=None, milestone_updates=None, blockers=None, auto_commit=False):

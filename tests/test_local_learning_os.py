@@ -187,13 +187,56 @@ class LocalLearningOSTest(unittest.TestCase):
         self.initialize()
         with self.assertRaisesRegex(ValueError, "Topic already exists"):
             self.initialize()
-        goal = self.engine.get_learning_context("geometry")["goal"]
-        self.engine.init_topic("geometry", "Ignored", "New objective", subtopic="circles", allow_existing_topic=True)
+        before = self.engine.get_learning_context("geometry")
+        result = self.engine.init_topic("geometry", "Ignored", "New objective", subtopic="circles",
+                                        allow_existing_topic=True)
         context = self.engine.get_learning_context("geometry")
         self.assertIsNone(context["subtopic"])
-        self.assertEqual(context["goal"], goal)
+        self.assertEqual(context["goal"], before["goal"])
+        self.assertEqual(context["topic_plan"], before["topic_plan"])
+        self.assertEqual(context["topic_progress"]["plan_revision"], 1)
+        self.assertEqual(context["topic_progress"]["revision"], 2)
+        self.assertIn("revision 1", result["message"])
+        self.assertEqual(context["suggested_by_topic_milestones"], {"triangles": ["angles", "similarity"], "circles": []})
         self.assertEqual(context["topic_progress"]["active_subtopics"], ["triangles", "circles"])
         self.assertTrue(self.engine.validate_instance_local()["ok"])
+
+    def test_milestone_inputs_require_a_canonical_destination(self):
+        args = ("models", "Models", "Compare predictions")
+        ref = dict(type="curriculum_node", domain="modern-language-models", id="training.pretraining")
+        milestone = dict(id="compare", title="Compare losses")
+        for options, error in [
+            (dict(subtopic_title="Comparison"), "subtopic_title"),
+            (dict(milestones=[milestone | {"curriculum_refs": [ref]}]), "curriculum_refs"),
+            (dict(milestones=None), "milestones"),
+        ]:
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, error):
+                self.engine.init_topic(*args, **options)
+        for extra, error in [
+            (dict(unknown_field=1), "unknown_field"),
+            (dict(completion_basis=[]), "completion_basis"),
+            (dict(completion_basis=None), "completion_basis"),
+            (dict(completion_basis={"score": float("nan")}), "completion_basis"),
+            (dict(completion_basis={"active_generation": 1}), "instance.lineage_key"),
+            (dict(curriculum_refs=ref), "curriculum_refs"),
+            (dict(curriculum_refs=[None]), "curriculum_refs"),
+            (dict(curriculum_refs=[ref | {"type": "domain"}]), "curriculum_refs"),
+            (dict(curriculum_refs=[ref | {"path": "other"}]), "curriculum_refs"),
+            (dict(curriculum_refs=[ref | {"domain": "../other"}]), "curriculum_refs"),
+            (dict(curriculum_refs=[ref | {"id": False}]), "curriculum_refs"),
+        ]:
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, error):
+                self.engine.init_topic(*args, subtopic="predictions", milestones=[milestone | extra])
+        self.assertFalse(self.root.exists())
+        basis = {"method": "Compare a new pair", "criteria": ["Explain the ranking"]}
+        self.engine.init_topic(*args, milestones=[milestone | {"completion_basis": basis}])
+        before = self.engine.get_learning_context("models")
+        self.assertEqual(before["topic_plan"]["plan"]["milestones"][0]["completion_basis"], basis)
+        with self.assertRaisesRegex(ValueError, "completion_basis"):
+            self.engine.init_topic(*args, subtopic="compare", allow_existing_topic=True,
+                                   milestones=[milestone | {"completion_basis": basis}])
+        self.assertEqual(self.engine.get_learning_context("models"), before)
+        self.assertFalse((self.root / "topics/models/subtopics").exists())
 
     def test_rejects_invalid_slugs_and_missing_evidence_before_writing(self):
         for topic in ("../escape", "x/y", "Upper", "a" * 65, "a\n", "con"):
