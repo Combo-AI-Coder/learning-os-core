@@ -9,12 +9,14 @@ import sys
 import tempfile
 import unittest
 
+import yaml
+
 from scripts.local_learning_os import LocalLearningOS
 
 
 SERVER = Path(__file__).resolve().parents[1] / "scripts" / "learning_os_mcp.py"
 NAMES = {"list_learning_state", "get_learning_context", "init_topic",
-         "save_checkpoint", "record_evidence", "reconcile_knowledge"}
+         "save_checkpoint", "record_evidence", "read_evidence", "reconcile_knowledge", "remove_knowledge_claim"}
 
 
 def _request(method, request_id=None, **params):
@@ -101,7 +103,7 @@ class LearningOSMCPTest(unittest.TestCase):
         for tool in results[3]["tools"]:
             self.assertEqual(tool["inputSchema"]["type"], "object")
             self.assertTrue(tool["description"])
-            if tool["name"] == "save_checkpoint":
+            if tool["name"] in {"save_checkpoint", "remove_knowledge_claim"}:
                 self.assertIn("expected_revision", tool["inputSchema"]["required"])
 
         def result(request_id):
@@ -167,6 +169,92 @@ class LearningOSMCPTest(unittest.TestCase):
                 self.assertEqual(json.loads(text)["revision"], 1)
             else:
                 self.assertIn(error, text)
+
+    def test_local_first_use_resume_and_withdrawal_across_restarts(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "instance"
+
+        def exchange(*calls):
+            messages = [_request("initialize", 1)]
+            messages.extend(_request("tools/call", i, name=name, arguments=args)
+                            for i, (name, args) in enumerate(calls, start=2))
+            process = subprocess.run(
+                [sys.executable, "-X", "utf8", str(SERVER), "--instance", str(root)],
+                input=b"".join(_frame(json.dumps(message).encode("utf-8"), False) for message in messages),
+                capture_output=True, check=True, timeout=30,
+            )
+            replies = [json.loads(line)["result"] for line in process.stdout.splitlines()[1:]]
+            self.assertEqual(len(replies), len(calls))
+            return [r["content"][0]["text"] if r.get("isError") else json.loads(r["content"][0]["text"])
+                    for r in replies]
+
+        topic = dict(topic="lm-predictions", title="Prediction and context", domain="modern-language-models",
+                     purpose="Explain why a likely next token need not be true. Compare two prompts.")
+        unit = dict(topic=topic["topic"], subtopic="plausible-continuations")
+        detour = dict(unit, subtopic="token-vocabulary")
+        read = {"topic": topic["topic"], "recent_evidence_limit": 0}
+        point = "Compare river-bank and money-bank prompts."
+        created, = exchange(("init_topic", topic))
+        self.assertIn("Goal recorded", created["message"])
+        self.assertIsNone(created["checkpoint_target"])
+        self.assertIn("allow_existing_topic=true", created["next_action"])
+        started, saved, _ = exchange(
+            ("init_topic", topic | unit | {"allow_existing_topic": True}),
+            ("save_checkpoint", dict(unit, expected_revision=1, return_point=point, ready_next=[point])),
+            ("init_topic", topic | detour | {"allow_existing_topic": True}),
+        )
+        self.assertEqual(started["checkpoint_target"], unit)
+        self.assertIn("Choose one small task", started["next_action"])
+        overview, explicit, independent = exchange(("get_learning_context", read),
+                                                    ("get_learning_context", read | unit),
+                                                    ("get_learning_context", read | detour))
+        self.assertIsNone(overview["subtopic"])
+        self.assertEqual(overview["primary_resume"]["ready_next"], [point])
+        self.assertEqual(explicit["subtopic_progress"], saved["progress"])
+        self.assertEqual(independent["subtopic_progress"]["resume"], {"return_point": None, "ready_next": []})
+        self.assertNotIn("primary_resume", independent)
+        self.assertEqual(explicit["goal"]["goal"]["purpose"]["value"], topic["purpose"])
+
+        engine = LocalLearningOS(root)
+        identity = dict(domain=topic["domain"], concept="representation.tokens_and_context",
+                        capability="conceptual_structure")
+        support = engine.record_evidence(**unit, **identity, summary="Explained contextual representation",
+                                         direction="support")["evidence_id"]
+        other = dict(identity, capability="explanation")
+        parallel = engine.record_evidence(**unit, **other, summary="Explained output eligibility",
+                                          direction="support")["evidence_id"]
+        for target, cited in ((identity, support), (other, parallel)):
+            engine.reconcile_knowledge(**target, state="provisional", confidence="medium",
+                                       basis_summary="One explanation", support_evidence_refs=[cited])
+        report = engine.record_evidence(**unit, **identity, direction="neutral",
+                                        summary="Learner says the earlier explanation came from a worked hint.")
+        evidence_ids = [support, parallel, report["evidence_id"]]
+        before = [(root / "evidence" / f"{evidence_id}.yaml").read_bytes() for evidence_id in evidence_ids]
+        stale, removed, repeated, reopened, absent = exchange(
+            ("remove_knowledge_claim", dict(identity, expected_revision=1)),
+            ("remove_knowledge_claim", dict(identity, expected_revision=2)),
+            ("remove_knowledge_claim", dict(identity, expected_revision=3)),
+            ("read_evidence", dict(evidence_id=support)),
+            ("read_evidence", dict(evidence_id="missing")),
+        )
+        self.assertIn("Stale knowledge revision", stale)
+        self.assertIn("Unknown knowledge claim", repeated)
+        self.assertEqual(removed["revision"], 3)
+        self.assertTrue(reopened["found"])
+        self.assertFalse(absent["found"])
+        after, = exchange(("get_learning_context", read))
+        claims = after["knowledge"][identity["domain"]]["concepts"][identity["concept"]]["capabilities"]
+        self.assertEqual(set(claims), {"explanation"})
+        self.assertEqual(claims["explanation"]["evidence_refs"]["support"], [parallel])
+        self.assertEqual(before, [(root / "evidence" / f"{evidence_id}.yaml").read_bytes()
+                                  for evidence_id in evidence_ids])
+        self.assertTrue(engine.validate_instance_local()["ok"])
+
+        progress_path = root / f"topics/{unit['topic']}/subtopics/{unit['subtopic']}/progress.yaml"
+        progress_path.write_text(yaml.safe_dump(dict(saved["progress"], schema_version="0.5")), encoding="utf-8")
+        progress_bytes = progress_path.read_bytes()
+        unsupported, = exchange(("save_checkpoint", dict(unit, expected_revision=2, return_point="Different focus")))
+        self.assertIn("state schema_version '0.5' is unsupported", unsupported)
+        self.assertEqual(progress_path.read_bytes(), progress_bytes)
 
     def test_newline_delimited_stdio(self):
         self.exchange(False)

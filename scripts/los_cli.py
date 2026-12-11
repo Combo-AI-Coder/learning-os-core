@@ -37,6 +37,9 @@ def _parser():
     context.add_argument("subtopic", nargs="?", default=None)
     context.add_argument("--recent-evidence-limit", type=int)
     context.add_argument("--no-teaching-guidance", dest="include_teaching_guidance", action="store_false")
+    context.add_argument("--include-probe-pointers", action="store_true",
+                         help="Find optional anchors for referenced Core nodes when selecting a probe")
+    command("read-evidence", "read_evidence", "Read one exact Evidence ID across topics", "evidence_id")
 
     init = command("init-topic", "init_topic", "Initialize a topic or add a subtopic", "topic", "title", "purpose")
     for option in ("subtopic", "subtopic-title", "objective", "domain", "display-timezone"):
@@ -69,6 +72,9 @@ def _parser():
     knowledge.add_argument("--expected-revision", type=int, help="Current domain knowledge revision (0 for a new file)")
     for side in ("support", "challenge"):
         knowledge.add_argument(f"--{side}-evidence-refs", type=json.loads, metavar="JSON")
+    removal = command("remove-knowledge-claim", "remove_knowledge_claim",
+                      "Remove one capability claim whose basis was withdrawn", "domain", "concept", "capability")
+    removal.add_argument("--expected-revision", type=int, required=True, help="Current domain knowledge revision")
     command("validate", "validate_instance_local", "Validate against the local Core")
     return parser
 
@@ -83,7 +89,7 @@ def main(argv=None):
     auto_commit = options.pop("auto_commit", False)
     command = options.pop("command")
     method = options.pop("method")
-    if command in {"init-topic", "checkpoint", "evidence", "knowledge"}:
+    if command in {"init-topic", "checkpoint", "evidence", "knowledge", "remove-knowledge-claim"}:
         options["auto_commit"] = auto_commit
     try:
         result = getattr(LocalLearningOS(Path(instance)), method)(**options)

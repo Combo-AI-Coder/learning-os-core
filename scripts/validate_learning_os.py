@@ -668,6 +668,14 @@ def instance_expected_types(p,rules=None):
     if rules is None: rules=INSTANCE_CANONICAL_PATH_RULES
     return tuple(t for rx,t in rules if rx.fullmatch(p))
 
+def supported_instance_state_schemas(core_config):
+    """Read the supported state versions from a Core manifest."""
+    manifest = core_config.get("manifest")
+    versions = manifest.get("supported_instance_state_schema_versions") if isinstance(manifest, dict) else None
+    if not isinstance(versions, list) or not all(isinstance(version, str) and version for version in versions):
+        raise ValueError("Core manifest.supported_instance_state_schema_versions missing or invalid (fail closed)")
+    return set(versions)
+
 def _semantic_id(value):
     if isinstance(value,dict):
         return value.get("id")
@@ -1012,10 +1020,8 @@ class InstanceValidator:
         except Exception as e:self.error("instance.core_config","config/core.yaml",str(e)); return
         if not isinstance(d,dict): self.error("instance.core_config","config/core.yaml","Core config must be a mapping"); return
         self.core_product=(d.get("product") or {}).get("id") if isinstance(d.get("product"),dict) else None
-        m=d.get("manifest") or {}
-        sv=m.get("supported_instance_state_schema_versions") if isinstance(m,dict) else None
-        if isinstance(sv,list) and all(isinstance(x,str) and x for x in sv): self.supported_state_schemas=set(sv)
-        else: self.error("instance.core_manifest","config/core.yaml","Core manifest.supported_instance_state_schema_versions missing or invalid (fail closed)")
+        try: self.supported_state_schemas=supported_instance_state_schemas(d)
+        except ValueError as e: self.error("instance.core_manifest","config/core.yaml",str(e))
         ddir=self.core_root/"domains"
         # Python 3.14 Path.is_dir() calls os.path.isdir() and swallows OSError;
         # stat() keeps PermissionError visible while treating absent/non-dir as sparse.
