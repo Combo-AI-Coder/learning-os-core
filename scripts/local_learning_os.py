@@ -98,6 +98,52 @@ def _evidence_order(document):
     return time, document["id"]
 
 
+def _targets_capability(evidence, domain, concept, capability):
+    targets = evidence.get("targets")
+    return isinstance(targets, list) and any(
+        isinstance(target, dict) and target.get("type") == "capability"
+        and target.get("domain") == domain and target.get("concept") == concept
+        and target.get("capability") == capability for target in targets
+    )
+
+
+def _support_trace(refs, evidence_by_id, domain, concept, capability):
+    support = refs.get("support") or []
+    if any(ref not in evidence_by_id for ref in [*support, *(refs.get("challenge") or [])]):
+        return "missing_reference"
+    if not support:
+        return "uncited"
+    for ref in support:
+        evidence = evidence_by_id[ref]
+        interpretation = evidence.get("interpretation")
+        if (isinstance(interpretation, dict) and interpretation.get("direction") == "support"
+                and all(interpretation.get(field) in ("medium", "high") for field in ("diagnosticity", "confidence"))
+                and _targets_capability(evidence, domain, concept, capability)):
+            return "classified_support"
+    return "weak_or_unclassified"
+
+
+def _start_result(topic, subtopic, milestones):
+    if subtopic is None:
+        return dict(
+            message="Goal recorded. There is no checkpoint target yet.",
+            checkpoint_target=None,
+            next_action=(f"When you have a starting activity, add a subtopic under {topic} with "
+                         "init-topic --allow-existing-topic --subtopic NEW_ID (MCP: init_topic with "
+                         "allow_existing_topic=true and subtopic=NEW_ID)."),
+        )
+    action = ("Choose one small task that serves the recorded goal, or ask your tutor to propose one. "
+              "Try it, then save a checkpoint with the next step.")
+    if milestones and milestones[0]["exit_criteria"]:
+        action = ("Use the supplied first milestone and its exit criteria to choose a short activity. "
+                  "Try it, then save a checkpoint with the next step.")
+    return dict(
+        message="Starting subtopic ready. The first checkpoint is still to be saved.",
+        checkpoint_target=dict(topic=topic, subtopic=subtopic),
+        next_action=action,
+    )
+
+
 def _planned_milestones(value, title):
     if value is None:
         value = [{"id": "start", "title": title}]
@@ -116,6 +162,25 @@ def _planned_milestones(value, title):
             "exit_criteria": _strings(item.get("exit_criteria", []), "exit_criteria"),
         }
     return list(milestones.values())
+
+
+def _probe_pointers(core_root, directory, filename):
+    if not isinstance(filename, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+\.md", filename):
+        return {}
+    relative = directory / filename
+    path = core_root / relative
+    if path.resolve() != path or not path.is_file():
+        return {}
+    pointers = {}
+    for section in re.split(r"(?m)^## ", path.read_text(encoding="utf-8"))[1:]:
+        heading = section.partition("\n")[0].rstrip()
+        target = re.search(r"(?m)^- Target node: `([^`]+)`$", section)
+        capability = re.search(r"(?m)^- Target capability: `([^`]+)`$", section)
+        if target and capability and re.fullmatch(r"[a-z0-9._-]+", heading):
+            pointers.setdefault(target[1], []).append(dict(
+                path=relative.as_posix(), anchor=heading, target_capability=capability[1],
+            ))
+    return pointers
 
 
 def _atomic_write(path, text, *, create):
@@ -186,6 +251,17 @@ class LocalLearningOS:
             key=_evidence_order, reverse=True,
         )
 
+    def _read_evidence(self, evidence_id):
+        _text(evidence_id, "evidence_id")
+        if evidence_id in {".", ".."} or any(char in evidence_id for char in "/\\:\x00"):
+            raise ValueError(f"Unknown evidence ID: {evidence_id}")
+        return self._read(f"evidence/{evidence_id}.yaml", optional=True)
+
+    def read_evidence(self, evidence_id):
+        """Read one exact Evidence ID from this Instance, across Topics."""
+        record = self._read_evidence(evidence_id)
+        return _json_data(dict(evidence_id=evidence_id, found=record is not None, evidence=record))
+
     @contextmanager
     def _write_lock(self):
         # Serialize local writers without adding a file to the learner's worktree.
@@ -201,6 +277,12 @@ class LocalLearningOS:
 
     def _save(self, documents, *, replace=None):
         prepared = []
+        if replace is not None and documents[replace]["document_type"] in schema.INSTANCE_STATE_TYPES:
+            supported = schema.supported_instance_state_schemas(_read_yaml(self.core_root / "config/core.yaml"))
+            version = documents[replace].get("schema_version")
+            if not isinstance(version, str) or version not in supported:
+                raise ValueError(f"{replace}: state schema_version {version!r} is unsupported "
+                                 f"by this Core (supported: {', '.join(sorted(supported))})")
         for relative, document in documents.items():
             path = self._path(relative)
             issues = schema.validate_instance_document_trust_boundary(
@@ -228,7 +310,7 @@ class LocalLearningOS:
                 path.unlink(missing_ok=True)
             raise
 
-    def _result(self, documents, message, auto_commit, **fields):
+    def _result(self, documents, commit_message, auto_commit, **fields):
         changed = list(documents)
         result = dict(changed_paths=changed, **fields)
         if not auto_commit:
@@ -243,7 +325,7 @@ class LocalLearningOS:
         try:
             if git("rev-parse", "--is-inside-work-tree", check=False).stdout.strip() == "true":
                 git("add", "--", *changed)
-                git("commit", "--only", "-m", message, "--", *changed)
+                git("commit", "--only", "-m", commit_message, "--", *changed)
                 result["commit_sha"] = git("rev-parse", "HEAD").stdout.strip()
         except (OSError, subprocess.CalledProcessError) as exc:
             detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) else str(exc)
@@ -287,6 +369,8 @@ class LocalLearningOS:
                 primary_subtopic=(progress.get("resume") or {}).get("primary_subtopic"), subtopics=subtopics,
             ))
 
+        evidence = self._evidence()
+        evidence_by_id = {record["id"]: record for record in evidence}
         knowledge = []
         for entry in self._entries("learner/knowledge"):
             if entry.suffix != ".yaml":
@@ -296,12 +380,14 @@ class LocalLearningOS:
             for concept, record in document["concepts"].items():
                 for capability, claim in ((record or {}).get("capabilities") or {}).items():
                     state, confidence = claim["state"], claim["confidence"]
+                    refs = claim.get("evidence_refs") or {}
+                    trace = _support_trace(refs, evidence_by_id, domain, concept, capability)
                     knowledge.append(dict(
                         domain=domain, concept=concept, capability=capability, state=state, confidence=confidence,
+                        support_trace=trace,
                         needs_attention=(state != "supported" or confidence == "low"
-                                         or bool((claim.get("evidence_refs") or {}).get("challenge"))),
+                                         or bool(refs.get("challenge")) or trace != "classified_support"),
                     ))
-        evidence = self._evidence()
         return _json_data(dict(
             initialized=self._read("config/instance.yaml", optional=True) is not None,
             topics=topics, knowledge=knowledge,
@@ -322,8 +408,51 @@ class LocalLearningOS:
             domains.extend(definition["subtopic"].get("source_domains") or [])
         return sorted({_slug(domain, "domain") for domain in domains if domain is not None})
 
+    def _curriculum_assets(self, plans, *, include_probe_pointers):
+        references = {}
+        for document in plans:
+            for milestone in document["plan"].get("milestones") or []:
+                for ref in milestone.get("curriculum_refs") or []:
+                    if isinstance(ref, dict) and ref.get("type") == "curriculum_node":
+                        domain, node = ref.get("domain"), ref.get("id")
+                        if isinstance(domain, str) and isinstance(node, str):
+                            references.setdefault(_slug(domain, "domain"), {})[node] = None
+        if not references:
+            return []
+        config = _read_yaml(self.core_root / "config/core.yaml")["domains"]
+        assets = []
+        for domain, node_ids in references.items():
+            if domain not in config.get("reusable_bases", []):
+                continue
+            directory = Path("domains") / domain
+            relative = directory / "curriculum.yaml"
+            curriculum_path = self.core_root / relative
+            if curriculum_path.resolve() != curriculum_path or not curriculum_path.is_file():
+                continue
+            curriculum = _read_yaml(curriculum_path)
+            if curriculum.get("document_type") != "curriculum" or curriculum["domain"]["id"] != domain:
+                continue
+            nodes = curriculum.get("nodes") or {}
+            aliases = curriculum.get("aliases") or {}
+            resolved = []
+            for ref_id in node_ids:
+                node_id = ref_id
+                if node_id not in nodes:
+                    node_id = aliases.get(ref_id)
+                    if isinstance(node_id, dict):
+                        node_id = node_id.get("to") or node_id.get("target") or node_id.get("id")
+                if isinstance(node_id, str) and node_id in nodes:
+                    resolved.append(dict(domain=domain, reference_id=ref_id, node_id=node_id,
+                                         title=nodes[node_id]["title"], curriculum_path=relative.as_posix()))
+            if include_probe_pointers and resolved:
+                probes = _probe_pointers(self.core_root, directory, config.get("optional_probe_file"))
+                for asset in resolved:
+                    asset["probe_pointers"] = probes.get(asset["node_id"], [])
+            assets.extend(resolved)
+        return assets
+
     def get_learning_context(self, topic, subtopic=None, *, recent_evidence_limit=10,
-                             include_teaching_guidance=True):
+                             include_teaching_guidance=True, include_probe_pointers=False):
         """Load canonical learning documents and recent scope-matched evidence."""
         if type(recent_evidence_limit) is not int or recent_evidence_limit < 0:
             raise ValueError("recent_evidence_limit must be a nonnegative integer")
@@ -345,6 +474,19 @@ class LocalLearningOS:
             plans.append(subtopic_plan)
             result.update(subtopic_definition=definitions[0], subtopic_plan=subtopic_plan,
                           subtopic_progress=self._read(f"{unit}/progress.yaml"))
+        else:
+            primary = (result["topic_progress"].get("resume") or {}).get("primary_subtopic")
+            if primary in units:
+                progress = self._read(f"{self._subtopic_path(topic, primary)}/progress.yaml")
+                resume = progress.get("resume") or {}
+                if resume.get("return_point"):
+                    result["primary_resume"] = dict(
+                        subtopic=primary, progress_revision=progress["revision"],
+                        return_point=resume.get("return_point"), ready_next=resume.get("ready_next") or [],
+                    )
+        assets = self._curriculum_assets(plans, include_probe_pointers=include_probe_pointers)
+        if assets:
+            result["curriculum_assets"] = assets
         result["knowledge"] = {
             domain: doc for domain in self._domains(goal, plans, definitions)
             if (doc := self._read(f"learner/knowledge/{domain}.yaml", optional=True)) is not None
@@ -441,7 +583,7 @@ class LocalLearningOS:
                 documents[replace] = progress
             self._save(documents, replace=replace)
             return self._result(documents, f"Initialize Learning OS {subtopic or topic}", auto_commit,
-                                topic=topic, subtopic=subtopic)
+                                topic=topic, subtopic=subtopic, **_start_result(topic, subtopic, planned))
 
     def save_checkpoint(self, topic, subtopic, *, return_point, expected_revision: int, ready_next=None,
                         current_milestone=None, milestone_updates=None, blockers=None, auto_commit=False):
@@ -498,8 +640,8 @@ class LocalLearningOS:
                                 revision=progress["revision"], progress=_json_data(progress))
 
     def record_evidence(self, topic, subtopic, *, summary, kind="learner_explanation",
-                        direction="support", diagnosticity="medium", novelty="medium",
-                        confidence="medium", domain=None, concept=None, capability="explanation",
+                        direction="deferred", diagnosticity="low", novelty="low",
+                        confidence="low", domain=None, concept=None, capability="explanation",
                         objective=None, assistance=None, auto_commit=False):
         """Append an immutable observation with an optional capability target."""
         base = self._topic_path(topic)
@@ -572,7 +714,6 @@ class LocalLearningOS:
             record["capabilities"] = claims = record.get("capabilities") or {}
             claim = claims.setdefault(capability, {})
             claim["evidence_refs"] = refs = claim.get("evidence_refs") or {}
-            expected_target = dict(type="capability", domain=domain, concept=concept, capability=capability)
             for side, values in (("support", support_evidence_refs), ("challenge", challenge_evidence_refs)):
                 previous_refs = refs.get(side) or []
                 if values is None:
@@ -580,19 +721,12 @@ class LocalLearningOS:
                 refs[side] = list(dict.fromkeys(_strings(values, f"{side}_evidence_refs")))
                 previous_ids = set(previous_refs)
                 for evidence_id in refs[side]:
-                    if evidence_id in {".", ".."} or any(char in evidence_id for char in "/\\:\x00"):
-                        raise ValueError(f"Unknown evidence ID: {evidence_id}")
-                    evidence = self._read(f"evidence/{evidence_id}.yaml", optional=True)
+                    evidence = self._read_evidence(evidence_id)
                     if evidence is None:
                         raise ValueError(f"Unknown evidence ID: {evidence_id}")
                     if evidence_id in previous_ids:
                         continue
-                    targets = evidence.get("targets")
-                    if not isinstance(targets, list) or not any(
-                        isinstance(target, dict)
-                        and all(target.get(key) == value for key, value in expected_target.items())
-                        for target in targets
-                    ):
+                    if not _targets_capability(evidence, domain, concept, capability):
                         raise ValueError(
                             f"Evidence {evidence_id!r} does not exactly target {domain}/{concept}/{capability}"
                         )
@@ -604,6 +738,32 @@ class LocalLearningOS:
             documents = {relative: document}
             self._save(documents, replace=relative if previous is not None else None)
             return self._result(documents, f"Reconcile Learning OS knowledge for {domain}", auto_commit,
+                                revision=document["revision"], knowledge=_json_data(document))
+
+    def remove_knowledge_claim(self, domain, concept, capability, *, expected_revision: int,
+                               auto_commit=False):
+        """Remove a scoped claim after the caller determines its basis is withdrawn."""
+        if type(expected_revision) is not int or expected_revision < 1:
+            raise ValueError("expected_revision must be a positive integer")
+        relative = f"learner/knowledge/{_slug(domain, 'domain')}.yaml"
+        concept, capability = _text(concept, "concept"), _text(capability, "capability")
+        with self._write_lock():
+            previous = self._read(relative)
+            revision = previous["revision"]
+            if revision != expected_revision:
+                raise ValueError(f"Stale knowledge revision: expected {expected_revision}, found {revision}")
+            concepts = previous["concepts"]
+            record = concepts.get(concept) or {}
+            claims = record.get("capabilities") or {}
+            if capability not in claims:
+                raise ValueError(f"Unknown knowledge claim: {domain}/{concept}/{capability}")
+            del claims[capability]
+            if not claims and record.keys() == {"capabilities"}:
+                del concepts[concept]
+            document = _advance(previous, datetime.now(UTC))
+            documents = {relative: document}
+            self._save(documents, replace=relative)
+            return self._result(documents, f"Remove Learning OS knowledge claim for {domain}", auto_commit,
                                 revision=document["revision"], knowledge=_json_data(document))
 
     def validate_instance_local(self):

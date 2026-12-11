@@ -36,10 +36,15 @@ def _tool(name, description, input_schema):
 TOOLS = [
     _tool("list_learning_state", "List topics, subtopics, resume positions, knowledge claims, and recent evidence IDs.",
           _object()),
-    _tool("get_learning_context", "Read a topic's canonical documents, domain knowledge, recent evidence, and teaching guidance. Selects a sole subtopic automatically.",
+    _tool("get_learning_context", "Read canonical learning state and recent scoped evidence. Selects a sole "
+          "subtopic automatically and exposes the saved primary action in a multi-subtopic overview.",
           _object(("topic",), topic=SLUG, subtopic=SLUG,
                   recent_evidence_limit={"type": "integer", "minimum": 0, "default": 10},
-                  include_teaching_guidance={**BOOL, "default": True})),
+                  include_teaching_guidance={**BOOL, "default": True},
+                  include_probe_pointers={**BOOL, "default": False,
+                                          "description": "Use when selecting a probe for a referenced Core node."})),
+    _tool("read_evidence", "Read one exact Evidence ID across topics in this Instance. An absent ID returns found=false.",
+          _object(("evidence_id",), evidence_id=TEXT)),
     _tool("init_topic", "Create a topic and optional starting subtopic. Set allow_existing_topic to append a new subtopic.",
           _object(("topic", "title", "purpose"), topic=SLUG, title=TEXT, purpose=TEXT, subtopic=SLUG,
                   subtopic_title=TEXT, objective=TEXT, domain=SLUG, display_timezone=TEXT,
@@ -54,10 +59,12 @@ TOOLS = [
                       "anyOf": [STATUS, _object(status=STATUS, additional=True)],
                   }},
                   blockers={"type": "array", "items": {"anyOf": [TEXT, OBJECT]}}, auto_commit=BOOL)),
-    _tool("record_evidence", "Append an immutable observation. Supply a concept to target a capability, and an assistance note if relevant.",
+    _tool("record_evidence", "Append an immutable observation. Supply the target and classification when known, "
+          "and record observed assistance.",
           _object(("topic", "subtopic", "summary"), topic=SLUG, subtopic=SLUG, summary=TEXT, kind=TEXT,
-                  direction={"type": "string", "enum": sorted(schema.EDIR), "default": "support"},
-                  diagnosticity=LEVEL, novelty=LEVEL, confidence=LEVEL, domain=SLUG, concept=TEXT,
+                  direction={"type": "string", "enum": sorted(schema.EDIR), "default": "deferred"},
+                  diagnosticity={**LEVEL, "default": "low"}, novelty={**LEVEL, "default": "low"},
+                  confidence={**LEVEL, "default": "low"}, domain=SLUG, concept=TEXT,
                   capability=TEXT, objective=TEXT, assistance=TEXT, auto_commit=BOOL)),
     _tool("reconcile_knowledge", "Update a capability claim with evidence that targets it and matches the cited direction. An empty reference list clears that side, while omission keeps existing references.",
           _object(("domain", "concept", "capability", "state", "confidence", "basis_summary"),
@@ -65,6 +72,10 @@ TOOLS = [
                   state={"type": "string", "enum": sorted(schema.CAP)}, confidence=LEVEL, basis_summary=TEXT,
                   expected_revision={"type": "integer", "minimum": 0, "description": "Use 0 to require a new knowledge file."},
                   support_evidence_refs=STRINGS, challenge_evidence_refs=STRINGS, auto_commit=BOOL)),
+    _tool("remove_knowledge_claim", "Remove one scoped claim at the current domain revision after deciding its "
+          "basis was withdrawn. The original observations are preserved.",
+          _object(("domain", "concept", "capability", "expected_revision"), domain=SLUG, concept=TEXT,
+                  capability=TEXT, expected_revision={"type": "integer", "minimum": 1}, auto_commit=BOOL)),
 ]
 TOOL_PROPERTIES = {tool["name"]: tool["inputSchema"]["properties"] for tool in TOOLS}
 

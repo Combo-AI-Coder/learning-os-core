@@ -48,7 +48,8 @@ class LocalLearningOSTest(unittest.TestCase):
         with patch("scripts.local_learning_os.datetime") as clock:
             clock.now.side_effect = [datetime(2026, 1, 1, minute=m, tzinfo=UTC) for m in (0, 1)]
             first = self.engine.record_evidence("geometry", "triangles", summary="Used an angle comparison",
-                                                concept="similarity", assistance="Used a diagram")["evidence_id"]
+                                                concept="similarity", assistance="Used a diagram",
+                                                direction="support")["evidence_id"]
             second = self.engine.record_evidence("geometry", "triangles", summary="Compared two figures")["evidence_id"]
         self.assertRegex(first, r"^evi_\d{8}T\d{6}_[a-f0-9]+$")
         self.assertNotEqual(first, second)
@@ -230,6 +231,95 @@ class LocalLearningOSTest(unittest.TestCase):
         with self.assertRaises(OSError):
             self.engine.record_evidence("geometry", "triangles", summary="Compare figures")
 
+    def test_cited_evidence_is_bounded_and_support_cues_track_the_record(self):
+        for topic in ("trace", "compute"):
+            self.engine.init_topic(topic, "Tokens", "Compare two prompts", subtopic="tokens",
+                                   domain="modern-language-models")
+        target = dict(concept="representation.tokens_and_context", capability="conceptual_structure")
+        support = self.engine.record_evidence(
+            "trace", "tokens", **target, summary="A different earlier token can change the contextual representation.",
+            assistance="Used a lookup table", direction="support", diagnosticity="medium", confidence="medium",
+        )["evidence_id"]
+        challenge = self.engine.record_evidence(
+            "compute", "tokens", **target, summary="The same last token always yields the same representation.",
+            direction="challenge", diagnosticity="medium", confidence="medium",
+        )["evidence_id"]
+        copied = self.engine.record_evidence(
+            "trace", "tokens", **target, summary="Both red occurrences use ID 0 and the input has three positions.",
+            assistance="Copied from the table",
+        )["evidence_id"]
+        for i in range(9):
+            self.engine.record_evidence("trace", "tokens", summary=f"Synthetic note {i}")
+        claim = dict(domain="modern-language-models", **target, confidence="medium", basis_summary="Scoped judgment")
+        self.engine.reconcile_knowledge(**claim, state="conflicted",
+                                        support_evidence_refs=[support], challenge_evidence_refs=[challenge])
+        trace = self.engine.get_learning_context("trace")
+        self.assertNotIn(support, [item["id"] for item in trace["recent_evidence"]])
+        self.assertNotIn(challenge, [item["id"] for item in trace["recent_evidence"]])
+        with patch.object(self.engine, "_read", wraps=self.engine._read) as reads:
+            self.assertEqual(self.engine.read_evidence(support)["evidence"]["observation"]["assistance"],
+                             "Used a lookup table")
+            self.assertEqual(self.engine.read_evidence(challenge)["evidence"]["context"]["topic"], "compute")
+            self.assertEqual([call.args[0] for call in reads.call_args_list],
+                             [f"evidence/{support}.yaml", f"evidence/{challenge}.yaml"])
+            reads.reset_mock()
+            self.engine.get_learning_context("trace", recent_evidence_limit=0)
+            self.assertFalse(any(call.args[0].startswith("evidence/") for call in reads.call_args_list))
+        interpretation = self.engine.read_evidence(copied)["evidence"]["interpretation"]
+        self.assertEqual(interpretation, dict(direction="deferred", diagnosticity="low", novelty="low", confidence="low"))
+        with self.assertRaisesRegex(ValueError, "direction 'deferred' cannot populate support"):
+            self.engine.reconcile_knowledge(**claim, state="supported", support_evidence_refs=[copied])
+        self.assertTrue(self.engine.list_learning_state()["knowledge"][0]["needs_attention"])
+        self.engine.reconcile_knowledge(**claim, state="supported", challenge_evidence_refs=[])
+        positive = self.engine.list_learning_state()["knowledge"][0]
+        self.assertFalse(positive["needs_attention"])
+        self.assertEqual(positive["support_trace"], "classified_support")
+        (self.root / "evidence" / f"{support}.yaml").unlink()
+        self.assertEqual(self.engine.read_evidence(support), dict(evidence_id=support, found=False, evidence=None))
+        partial = self.engine.list_learning_state()["knowledge"][0]
+        self.assertTrue(partial["needs_attention"])
+        self.assertEqual(partial["support_trace"], "missing_reference")
+        weak = self.engine.record_evidence(
+            "trace", "tokens", **target, summary="Followed the worked trace", direction="support",
+            confidence="low",
+        )["evidence_id"]
+        for citations, status in (([weak], "weak_or_unclassified"), ([], "uncited")):
+            self.engine.reconcile_knowledge(**claim, state="supported", support_evidence_refs=citations)
+            summary = self.engine.list_learning_state()["knowledge"][0]
+            self.assertEqual(summary["state"], "supported")
+            self.assertTrue(summary["needs_attention"])
+            self.assertEqual(summary["support_trace"], status)
+
+    def test_curriculum_ref_resolves_to_core_node_and_opt_in_probe_pointer(self):
+        self.engine.init_topic("models", "Models", "Compare two prompts",
+                               subtopic="tokens", domain="modern-language-models")
+        args = ("models", "tokens")
+        self.assertNotIn("curriculum_assets", self.engine.get_learning_context(*args))
+        relative = "topics/models/subtopics/tokens/plan.yaml"
+        node = "representation.tokens_and_context"
+        with (self.root / relative).open(encoding="utf-8") as file:
+            plan = yaml.safe_load(file)
+        plan["plan"]["milestones"][0]["curriculum_refs"] = [
+            dict(type="curriculum_node", domain="modern-language-models", id=node),
+            dict(type="curriculum_node", domain="modern-language-models", id="inference.decoding"),
+        ]
+        (self.root / relative).write_text(yaml.safe_dump(plan), encoding="utf-8")
+        self.assertTrue(self.engine.validate_instance_local()["ok"])
+        with patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as reads:
+            default = self.engine.get_learning_context(*args)["curriculum_assets"]
+            self.assertFalse(any(call.args[0].name == "probes.md" for call in reads.call_args_list))
+        self.assertEqual(default[0], dict(
+            node_id=node, reference_id=node, domain="modern-language-models",
+            title="Tokens, vocabulary, context, and embeddings",
+            curriculum_path="domains/modern-language-models/curriculum.yaml",
+        ))
+        opted_in = self.engine.get_learning_context(*args, include_probe_pointers=True)["curriculum_assets"]
+        self.assertEqual(opted_in[0]["probe_pointers"], [dict(
+            path="domains/modern-language-models/probes.md",
+            anchor="mlm.tokens-context.trace-and-change.v1", target_capability="conceptual_structure",
+        )])
+        self.assertEqual(opted_in[1]["probe_pointers"], [])
+
     @unittest.skipUnless(shutil.which("git"), "Git is required")
     def test_auto_commit_scopes_real_staging_and_returns_sha(self):
         self.initialize()
@@ -287,10 +377,29 @@ class LocalLearningOSTest(unittest.TestCase):
         self.assertIn("--expected-revision", missing.stderr)
         self.assertEqual((self.root / PROGRESS).read_bytes(), before)
         evidence_id = cli(*instance, "--json", "evidence", "geometry", "triangles", "Explained an angle",
-                          "--concept", "angles")["evidence_id"]
+                          "--concept", "angles", "--direction", "support")["evidence_id"]
         cli(*instance, "--json", "knowledge", "geometry", "angles", "explanation", "--state", "provisional",
             "--confidence", "low", "--basis-summary", "One example", "--expected-revision", "0",
             "--support-evidence-refs", json.dumps([evidence_id]))
         self.assertEqual(cli(*instance, "context", "geometry", "--json")["subtopic"], "triangles")
         self.assertEqual(cli(*instance, "list", "--json")["evidence"]["latest_ids"], [evidence_id])
         self.assertTrue(cli(*instance, "validate", "--json")["ok"])
+        removal = (*instance, "--json", "remove-knowledge-claim", "geometry", "angles", "explanation")
+        self.assertEqual(cli(*removal, "--expected-revision", "1")["knowledge"]["concepts"], {})
+        self.assertIn("Stale knowledge revision", invoke(*removal, "--expected-revision", "1").stderr)
+        self.assertTrue(cli(*instance, "--json", "read-evidence", evidence_id)["found"])
+
+        progress = self.root / PROGRESS
+        document = yaml.safe_load(before)
+        document["schema_version"] = "0.5"
+        progress.write_text(yaml.safe_dump(document), encoding="utf-8")
+        unsupported = progress.read_bytes()
+        self.assertIn("instance.state_schema_unsupported", str(invoke(*instance, "validate").stdout))
+        refused = invoke(*checkpoint, "--expected-revision", "2")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("state schema_version '0.5' is unsupported", refused.stderr)
+        self.assertEqual(progress.read_bytes(), unsupported)
+        document["schema_version"] = "0.1"
+        progress.write_text(yaml.safe_dump(document), encoding="utf-8")
+        saved = cli(*checkpoint, "--expected-revision", "2", "--json")
+        self.assertEqual((saved["revision"], saved["progress"]["schema_version"]), (3, "0.1"))
