@@ -49,12 +49,36 @@ absent and the original Evidence stays available.
 
 You can record a goal first and add a checkpoint target later. Repeat
 `init-topic` with the topic, title and purpose and add
-`--allow-existing-topic --subtopic NEW_ID`. An overview for a topic with
-multiple subtopics includes `primary_resume` when the primary unit has a
-saved action. Pass a subtopic ID to read that unit's complete context.
-When a plan references a reusable Core node, `curriculum_assets` points to the
-node in the Core checkout. Add `--include-probe-pointers` when choosing a probe.
-Review the anchor's applicability and prerequisites before using it.
+`--allow-existing-topic --subtopic NEW_ID`. This creates the unit and records
+it in Topic Progress. The Topic Plan keeps its revision. In `context TOPIC`,
+`suggested_by_topic_milestones` lists the materialized units and the IDs of
+the Topic milestones that suggest each one. An empty list means the unit is
+available without a corresponding suggestion in the current Topic Plan.
+Use `context TOPIC NEW_ID` to read the appended milestones. A multi-unit
+overview includes `primary_resume` when the primary unit has a saved action.
+
+For example, to link a starting activity to the curriculum, pass this JSON
+array as `--milestones` on `init-topic` with `--subtopic`, or as the
+`milestones` argument to MCP `init_topic` with `subtopic`.
+
+```json
+[{
+  "id": "compare",
+  "title": "Compare next-token predictions",
+  "exit_criteria": ["Explain the loss ordering for two predictions."],
+  "completion_basis": {"method": "held-out comparison", "criterion": "justify the ordering"},
+  "curriculum_refs": [{"type": "curriculum_node", "domain": "modern-language-models", "id": "training.pretraining"}]
+}]
+```
+
+`completion_basis` belongs to a new Topic Plan and accepts nonblank text or
+a JSON object. Omit it when appending to an existing Topic. `curriculum_refs`
+belongs to the Subtopic Plan and requires a unit ID, as does `subtopic_title`.
+Use `validate` to check references against the effective curriculum. For a
+referenced reusable Core node, fresh unit context returns `curriculum_assets`
+with the node ID and curriculum path. Read the curriculum's `requires`
+edges for prerequisites. Add `--include-probe-pointers` when choosing a
+probe and review the anchor's applicability before using it.
 
 `LEARNING_OS_INSTANCE_DIR` can supply the Instance path for either entry point.
 
