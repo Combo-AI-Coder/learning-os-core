@@ -47,6 +47,7 @@ from scripts.runtime_adapter import (
 from scripts.validate_learning_os import (
     DeploymentBinding,
     dropped_checkpoint_milestones,
+    evidence_source_id,
     evidence_source_problem,
     targets_capability,
     instance_expected_types,
@@ -2963,14 +2964,21 @@ class RuntimeSessionBroker:
                     f"{direction!r} cannot populate {side}"
                 )
 
-        # Include retained citations on the same claim, even across directions.
-        # A withdrawal with no new citations need not regain read access to old records.
-        for target in dict.fromkeys(key[:3] for key, _ in pending):
-            records = (lookup(ref) for side in ("support", "challenge")
-                       for ref in candidate_refs.get((*target, side), ()))
+        # Only read new citations and their linked originals through the broker.
+        # The pinned Instance validator checks the complete resulting claim,
+        # including retained reinterpretations, in the materialized snapshot.
+        additions = {}
+        for key, ref in pending:
+            additions.setdefault(key[:3], []).append(evidence_cache[ref])
+        for target, records in additions.items():
             problem = evidence_source_problem(records, lookup)
             if problem:
                 raise GuardRejected(problem[1])
+            cited = {ref for side in ("support", "challenge")
+                     for ref in candidate_refs.get((*target, side), ())}
+            if any(evidence_source_id(row) != row["id"] and evidence_source_id(row) in cited
+                   for row in records):
+                raise GuardRejected("Multiple citations of one observation")
 
     def reconcile_knowledge(
         self,

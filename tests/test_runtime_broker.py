@@ -1215,6 +1215,20 @@ class RuntimeSessionBrokerTests(unittest.TestCase):
         self.assertTrue(self.broker.reconcile_knowledge(session, content=knowledge_candidate(evidence_id="evi-report"),
                         expected_blob_sha="e" * 40, message="Cite the reassessment alone").applied)
 
+    def test_retained_reinterpretation_and_new_original_still_conflict(self):
+        self.seed_knowledge_evidence()
+        self.seed_linked_interpretation()
+        self.provider.docs[READ_PATH] = knowledge_candidate(revision=1, evidence_id="evi-report")
+        self.policy = RuntimeCapabilityPolicy(readable_roots=("learner", "evidence"), writable_roots=(READ_PATH,))
+        session = self.open()
+        candidate = yaml.safe_load(knowledge_candidate())
+        refs = candidate["concepts"]["token-identity"]["capabilities"]["explanation"]["evidence_refs"]
+        refs["support"].append("evi-report")
+        with self.assertRaises(GuardRejected):
+            self.broker.reconcile_knowledge(session, content=yaml.safe_dump(candidate),
+                                            expected_blob_sha="e" * 40, message="Reject repeated observation")
+        self.assertFalse(any(call[0] == "update" for call in self.provider.calls))
+
     def test_reconcile_knowledge_checks_original_read_authority_before_access(self):
         original = self.seed_knowledge_evidence()
         report = self.seed_linked_interpretation()
