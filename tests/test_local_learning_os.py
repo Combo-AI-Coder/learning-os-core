@@ -340,6 +340,23 @@ class LocalLearningOSTest(unittest.TestCase):
                 path.write_bytes(old)
         self.assertEqual(self.engine.list_learning_state()["incomplete_setups"], [])
 
+    def test_scalar_current_milestone_keeps_the_whole_id_on_resume(self):
+        self.initialize()
+        path = self.root / PROGRESS
+        state = yaml.safe_load(path.read_bytes())
+        for position in ("similarity", ["similarity"]):
+            with self.subTest(position=position):
+                state["current"]["milestone"] = position
+                stored = yaml.safe_dump(state).encode()
+                path.write_bytes(stored)
+                fresh = LocalLearningOS(self.root)
+                self.assertTrue(fresh.validate_instance_local()["ok"])
+                hint = fresh.get_learning_context("geometry")["resume_hint"]
+                self.assertEqual((hint["basis"], hint["milestone"]), ("current_milestone", "similarity"))
+                unit = fresh.list_learning_state()["topics"][0]["subtopics"][0]
+                self.assertEqual(unit["current_milestone"], ["similarity"])
+                self.assertEqual(path.read_bytes(), stored)
+
     def test_dropped_milestone_does_not_become_a_current_or_suggested_checkpoint(self):
         self.initialize()
         self.engine.append_subtopic("geometry", "circles", "Circles", "Draw")

@@ -208,6 +208,12 @@ def _position_issues(directory, plan, progress):
     return issues
 
 
+def _current_milestones(progress):
+    """Read a legacy scalar as a single ID without rewriting saved progress."""
+    stored = (progress.get("current") or {}).get("milestone")
+    return [stored] if isinstance(stored, str) else stored or []
+
+
 def _resume_hint(unit, plan, progress):
     """Expose a checkable starting point. A route suggestion never advances progress."""
     resume = progress.get("resume") or {}
@@ -218,7 +224,7 @@ def _resume_hint(unit, plan, progress):
         return dict(**common, basis="checkpoint" if focus else "ready_next",
                     focus=focus, ready_next=resume.get("ready_next") or [])
     milestones = {item["id"]: item for item in plan.get("milestones") or []}
-    for basis, keys in (("current_milestone", (progress.get("current") or {}).get("milestone")),
+    for basis, keys in (("current_milestone", _current_milestones(progress)),
                         ("suggested_sequence", plan.get("suggested_sequence"))):
         for key in keys or []:
             state = (progress.get("milestones") or {}).get(key) or {}
@@ -648,7 +654,7 @@ class LocalLearningOS:
                 subtopics.append(dict(
                     subtopic=subtopic, title=definition.get("title"), lifecycle=definition.get("lifecycle"),
                     progress_revision=state["revision"], progress_updated_at=state.get("updated_at"),
-                    current_milestone=(state.get("current") or {}).get("milestone", []) if resumable else [],
+                    current_milestone=_current_milestones(state) if resumable else [],
                     return_point=point, focus=point.get("focus") if isinstance(point, dict) else point,
                 ))
             identity = goal["topic"]
@@ -1059,7 +1065,7 @@ class LocalLearningOS:
                 if key not in by_id or (states.get(key) or {}).get("status") == "completed":
                     raise ValueError(f"Cannot drop unknown or completed milestone: {key}")
                 point = (progress.get("resume") or {}).get("return_point")
-                if (key in ((progress.get("current") or {}).get("milestone") or [])
+                if (key in _current_milestones(progress)
                         or isinstance(point, dict) and key == point.get("milestone")):
                     raise ValueError(f"Move the checkpoint before dropping its milestone: {key}")
                 states.setdefault(key, {})["status"] = "dropped"
