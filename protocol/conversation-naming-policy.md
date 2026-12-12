@@ -1,12 +1,12 @@
 ---
 protocol: conversation-naming-policy
-version: "0.2"
+version: "0.3"
 schema_compatibility: "0.3"
 ---
 
 # Conversation Naming Policy
 
-This protocol governs first-turn suggested conversation names. It exists only to allocate physical conversation sequence labels safely and must never be used as learner state, project/session writer authority, or lineage generation identity.
+Ordinary conversations use descriptive suggested names without a physical sequence label. A numbered name is optional; allocate a new Cxx only for an explicit request for numbered naming or when a separately authorized existing continuity operation requires a physical navigation label. Ordinary bootstrap, teaching, and resume do not require a sequence-registry read or write. This protocol preserves existing numbered names and safe allocation semantics; naming metadata is never learner state, project/session writer authority, or lineage generation identity.
 
 ## 1. Separation of concerns
 
@@ -18,7 +18,7 @@ This protocol governs first-turn suggested conversation names. It exists only to
 
 ## 2. Production vs non-production scopes
 
-Resolve identity and usage before allocating a sequence.
+Resolve identity and usage before any optional sequence allocation. When none is needed, use the descriptive template in chat_routing.suggested_names without consulting the registry.
 
 ### Production scopes
 
@@ -51,7 +51,8 @@ A production `Cxx` is appropriate only when all of the following hold:
 
 1. the surface is an actual user conversation intended for ongoing work, learning, review, or maintenance;
 2. the user has created or explicitly selected that physical conversation as the work surface;
-3. the assistant is not running a synthetic acceptance/test/migration probe whose purpose is to validate allocation behavior itself.
+3. the assistant is not running a synthetic acceptance/test/migration probe whose purpose is to validate allocation behavior itself; and
+4. a numbered name was explicitly requested, or a separately authorized existing continuity operation actually requires a physical navigation label.
 
 If the surface is only a test fixture, temporary probe, acceptance harness, or disposable synthetic conversation, it MUST use a non-production scope.
 
@@ -59,7 +60,7 @@ If a user explicitly selects an already-existing physical work conversation with
 
 ## 4. Production allocation transaction
 
-On the first assistant turn of a genuinely new user work conversation, after bootstrap and identity resolution:
+Only when a new production sequence is needed under Section 3, after bootstrap and identity resolution:
 
 1. Read the Core `chat_routing.conversation_name_behavior.sequence_registry` setting from `config/core.yaml` and use that repository-relative Instance registry path.
 2. If this physical conversation already has an established valid production `Cxx` identity, reuse it and do not reserve another number.
@@ -68,13 +69,13 @@ On the first assistant turn of a genuinely new user work conversation, after boo
 5. Compute `n = last_allocated + 1`.
 6. Update only the sequence registry, setting that production scope's `last_allocated: n` and a reliable `updated_at`, using the fetched blob SHA as CAS protection.
 7. If the CAS conflicts, re-fetch, recompute from the newer value, and retry. Never use last-write-wins.
-8. Render `Cxx` as `C` plus the decimal number padded to at least two digits (`C01` ... `C99`, then `C100`, etc.), substitute it into the configured name template, and explicitly report the suggested name.
+8. Render `Cxx` as `C` plus the decimal number padded to at least two digits (`C01` ... `C99`, then `C100`, etc.), substitute it into the configured numbered name template (chat_routing.numbered_suggested_names). Show the numbered name if requested or needed for the specific navigation operation; ordinary replies do not need to repeat it.
 
 A valid production reservation is consumed once it corresponds to a real user work conversation, even if that conversation is later abandoned or manually renamed. Confirmed real conversation numbers are never reused.
 
 ## 5. Non-production allocation transaction
 
-Acceptance/test/migration-simulation work follows the same CAS discipline but uses an independent non-production scope.
+When acceptance/test/migration-simulation work actually exercises numbering, it follows the same CAS discipline but uses an independent non-production scope. Unrelated tests need no sequence allocation.
 
 1. Resolve the corresponding non-production scope such as `acceptance:learning_os`.
 2. Fresh-fetch the sequence registry and its current blob SHA.
@@ -95,7 +96,7 @@ After allocation, all ordinary writer-safety rules remain unchanged. Reading or 
 
 ## 7. Failure behavior
 
-If the registry cannot be read or the reservation cannot be committed safely, do not guess or claim a unique production `Cxx`. Report that sequence synchronization failed and continue only with work that is safe under the conversation's existing authority.
+If an explicitly needed sequence cannot be read or reserved safely, do not guess or claim a unique production Cxx; report the numbering failure for that operation. A descriptive name and ordinary authorized learning/resume remain available independently. Any existing continuity operation that requires verified navigation metadata still follows its own prerequisites and guards.
 
 For test/acceptance work, failure to allocate a non-production sequence MUST NOT be repaired by consuming a production number.
 

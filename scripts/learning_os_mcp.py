@@ -33,12 +33,15 @@ def _tool(name, description, input_schema):
     return {"name": name, "description": description, "inputSchema": input_schema}
 
 
-MILESTONE = _object(
+UNIT_MILESTONE = _object(
     ("id", "title"), id=TEXT, title=TEXT, exit_criteria=STRINGS,
-    completion_basis={"anyOf": [TEXT, OBJECT], "description": "Completion basis for a new Topic Plan."},
     curriculum_refs={"type": "array", "description": "Curriculum links for a Subtopic Plan. Requires subtopic.",
                      "items": _object(("type", "domain", "id"), type={"const": "curriculum_node"},
                                       domain=SLUG, id=TEXT)},
+)
+MILESTONE = _object(
+    ("id", "title"), **UNIT_MILESTONE["properties"],
+    completion_basis={"anyOf": [TEXT, OBJECT], "description": "Completion basis for a new Topic Plan."},
 )
 
 
@@ -66,6 +69,10 @@ TOOLS = [
                              "properties": {"milestones": {"contains": {"required": ["curriculum_refs"]}}}},
                       "then": {"required": ["subtopic"]},
                   }),
+    _tool("append_subtopic", "Add a checkpoint target to an existing topic without changing its Goal or Plan.",
+          _object(("topic", "subtopic", "subtopic_title", "objective"), topic=SLUG, subtopic=SLUG,
+                  subtopic_title=TEXT, objective=TEXT, domain=SLUG,
+                  milestones={"type": "array", "items": UNIT_MILESTONE}, auto_commit=BOOL)),
     _tool("save_checkpoint", "Save resume and progress fields at the revision read from list or context.",
           _object(("topic", "subtopic", "return_point", "expected_revision"), topic=SLUG, subtopic=SLUG,
                   expected_revision={"type": "integer", "minimum": 1},
@@ -106,7 +113,7 @@ def _call(engine, params, auto_commit):
             raise ValueError("Tool arguments must be an object")
         properties = TOOL_PROPERTIES[name]
         for key, value in arguments.items():
-            if name == "init_topic" and key in properties and value is None:
+            if name in {"init_topic", "append_subtopic"} and key in properties and value is None:
                 raise ValueError(f"{key} must be a {properties[key]['type']}")
             if properties.get(key, {}).get("type") == "boolean" and type(value) is not bool:
                 raise ValueError(f"{key} must be a boolean")

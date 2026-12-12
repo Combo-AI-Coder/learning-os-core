@@ -130,9 +130,9 @@ def _start_result(topic, subtopic, milestones):
         return dict(
             message="Goal recorded. There is no checkpoint target yet.",
             checkpoint_target=None,
-            next_action=(f"When you have a starting activity, add a subtopic under {topic} with "
-                         "init-topic --allow-existing-topic --subtopic NEW_ID (MCP: init_topic with "
-                         "allow_existing_topic=true and subtopic=NEW_ID)."),
+            next_action=(f"When you have a starting activity, use append-subtopic {topic} NEW_ID "
+                         '"UNIT TITLE" "OBJECTIVE" (MCP: append_subtopic with topic, subtopic, '
+                         "subtopic_title and objective)."),
         )
     action = ("Choose one small task that serves the recorded goal, or ask your tutor to propose one. "
               "Try it, then save a checkpoint with the next step.")
@@ -555,13 +555,29 @@ class LocalLearningOS:
                    objective=None, milestones=_DEFAULT_MILESTONES, domain=None, display_timezone="UTC",
                    auto_commit=False, allow_existing_topic=False):
         """Initialize a topic, or append a subtopic with explicit opt-in."""
+        title, purpose = _text(title, "title"), _text(purpose, "purpose")
+        if subtopic_title is not None and subtopic is None:
+            raise ValueError("subtopic_title requires a subtopic")
+        return self._create_plans(
+            topic, subtopic, title if subtopic_title is None else subtopic_title,
+            purpose if objective is None else objective, milestones=milestones, domain=domain, auto_commit=auto_commit,
+            new_goal=(title, purpose), display_timezone=display_timezone, allow_existing_topic=allow_existing_topic,
+        )
+
+    def append_subtopic(self, topic, subtopic, subtopic_title, objective, *,
+                        milestones=_DEFAULT_MILESTONES, domain=None, auto_commit=False):
+        """Add a checkpoint target under an existing Topic Plan."""
+        if subtopic is None:
+            raise ValueError("A new subtopic ID is required")
+        return self._create_plans(topic, subtopic, subtopic_title, objective, milestones=milestones,
+                                  domain=domain, auto_commit=auto_commit, allow_existing_topic=True)
+
+    def _create_plans(self, topic, subtopic, subtopic_title, objective, *, milestones, domain, auto_commit,
+                      allow_existing_topic, new_goal=None, display_timezone="UTC"):
         base = self._topic_path(topic)
         unit = None if subtopic is None else self._subtopic_path(topic, subtopic)
-        title, purpose = _text(title, "title"), _text(purpose, "purpose")
-        objective = purpose if objective is None else _text(objective, "objective")
-        if subtopic_title is not None and unit is None:
-            raise ValueError("subtopic_title requires a subtopic")
-        unit_title = title if subtopic_title is None else _text(subtopic_title, "subtopic_title")
+        unit_title = _text(subtopic_title, "subtopic_title")
+        objective = _text(objective, "objective")
         if domain is not None:
             _slug(domain, "domain")
         timezone = _text(display_timezone, "display_timezone")
@@ -571,7 +587,7 @@ class LocalLearningOS:
         with self._write_lock():
             now = datetime.now(UTC)
             documents = {}
-            existing = self._read(f"{base}/goal.yaml", optional=True)
+            existing = self._read(f"{base}/goal.yaml", optional=new_goal is not None)
             if existing is not None and not (allow_existing_topic and unit):
                 raise ValueError(f"Topic already exists: {topic}")
             if unit and self._path(f"{unit}/definition.yaml").exists():
@@ -619,6 +635,7 @@ class LocalLearningOS:
                     source_domains=[domain] if domain else [], replaced_by=[],
                 ))
             if existing is None:
+                title, purpose = new_goal
                 identity = dict(id=topic, title=title)
                 if domain:
                     identity["domain"] = domain

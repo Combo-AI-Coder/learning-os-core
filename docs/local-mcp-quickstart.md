@@ -47,10 +47,24 @@ When you determine that a claim has lost its sole basis, use
 with the domain Knowledge revision from context. The scoped claim becomes
 absent and the original Evidence stays available.
 
-You can record a goal first and add a checkpoint target later. Repeat
-`init-topic` with the topic, title and purpose and add
-`--allow-existing-topic --subtopic NEW_ID`. This creates the unit and records
-it in Topic Progress. The Topic Plan keeps its revision. In `context TOPIC`,
+### Add a unit to an existing topic
+
+You can record a goal first with `init-topic` and add a checkpoint target
+later. Supply the existing Topic ID, a new unit ID, the unit title and its
+objective. For example, after creating `geometry` above, run:
+
+```sh
+python scripts/los_cli.py --instance /path/to/instance append-subtopic geometry circles "Circles" "Compare radii and diameters" --domain geometry
+python scripts/los_cli.py --instance /path/to/instance context geometry circles
+```
+
+For MCP, call `append_subtopic` with `topic`, `subtopic`, `subtopic_title` and
+`objective`. Both interfaces accept optional `domain` and `milestones`.
+A missing Topic or duplicate unit ID fails. A successful append advances
+Topic Progress and preserves the Goal and Topic Plan, including their revisions.
+The new unit's plan references the current Topic Plan revision.
+
+In `context TOPIC`,
 `suggested_by_topic_milestones` lists the materialized units and the IDs of
 the Topic milestones that suggest each one. An empty list means the unit is
 available without a corresponding suggestion in the current Topic Plan.
@@ -58,21 +72,23 @@ Use `context TOPIC NEW_ID` to read the appended milestones. A multi-unit
 overview includes `primary_resume` when the primary unit has a saved action.
 
 For example, to link a starting activity to the curriculum, pass this JSON
-array as `--milestones` on `init-topic` with `--subtopic`, or as the
-`milestones` argument to MCP `init_topic` with `subtopic`.
+array as `--milestones` on `append-subtopic`, or as the `milestones` argument
+to MCP `append_subtopic`. The same array works when creating a new Topic
+with an initial subtopic.
 
 ```json
 [{
   "id": "compare",
   "title": "Compare next-token predictions",
   "exit_criteria": ["Explain the loss ordering for two predictions."],
-  "completion_basis": {"method": "held-out comparison", "criterion": "justify the ordering"},
   "curriculum_refs": [{"type": "curriculum_node", "domain": "modern-language-models", "id": "training.pretraining"}]
 }]
 ```
 
-`completion_basis` belongs to a new Topic Plan and accepts nonblank text or
-a JSON object. Omit it when appending to an existing Topic. `curriculum_refs`
+Only when creating a new Topic with `init-topic` or `init_topic`, you can add
+`completion_basis` to a milestone as nonblank text or a JSON object such as
+`{"method": "held-out comparison", "criterion": "justify the ordering"}`.
+It belongs to the Topic Plan and is rejected on append. `curriculum_refs`
 belongs to the Subtopic Plan and requires a unit ID, as does `subtopic_title`.
 Use `validate` to check references against the effective curriculum. For a
 referenced reusable Core node, fresh unit context returns `curriculum_assets`

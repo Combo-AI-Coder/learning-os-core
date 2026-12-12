@@ -201,6 +201,33 @@ class LocalLearningOSTest(unittest.TestCase):
         self.assertEqual(context["topic_progress"]["active_subtopics"], ["triangles", "circles"])
         self.assertTrue(self.engine.validate_instance_local()["ok"])
 
+    def test_append_requires_existing_topic_and_uses_current_plan_revision(self):
+        args = ("geometry", "circles", "Circles", "Compare radii")
+        with self.assertRaisesRegex(ValueError, "goal.yaml"):
+            self.engine.append_subtopic(*args)
+        self.assertFalse((self.root / "topics").exists())
+        self.initialize()
+        base = self.root / "topics/geometry"
+        for file, key in (("plan.yaml", "revision"), ("progress.yaml", "plan_revision")):
+            path = base / file
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+            data[key] = 3
+            path.write_text(yaml.safe_dump(data), encoding="utf-8")
+        before = self.engine.get_learning_context("geometry")
+        with self.assertRaisesRegex(ValueError, "completion_basis"):
+            self.engine.append_subtopic(*args, milestones=[dict(id="a", title="A", completion_basis="Show work")])
+        self.assertEqual(self.engine.get_learning_context("geometry"), before)
+        self.engine.append_subtopic(*args)
+        with self.assertRaisesRegex(ValueError, "Subtopic already exists"):
+            self.engine.append_subtopic(*args)
+        context = self.engine.get_learning_context("geometry", "circles")
+        self.assertEqual(context["subtopic_plan"]["plan"]["based_on"]["topic_plan_revision"], 3)
+        self.assertEqual(context["topic_plan"], before["topic_plan"])
+        self.assertEqual(context["topic_progress"]["revision"], before["topic_progress"]["revision"] + 1)
+        self.assertEqual(context["topic_progress"]["resume"], before["topic_progress"]["resume"])
+        self.assertEqual(context["topic_progress"]["active_subtopics"], ["triangles", "circles"])
+        self.assertTrue(self.engine.validate_instance_local()["ok"])
+
     def test_milestone_inputs_require_a_canonical_destination(self):
         args = ("models", "Models", "Compare predictions")
         ref = dict(type="curriculum_node", domain="modern-language-models", id="training.pretraining")

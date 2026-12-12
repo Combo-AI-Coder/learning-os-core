@@ -42,10 +42,14 @@ def _parser():
     command("read-evidence", "read_evidence", "Read one exact Evidence ID across topics", "evidence_id")
 
     init = command("init-topic", "init_topic", "Initialize a topic or add a subtopic", "topic", "title", "purpose")
-    for option in ("subtopic", "subtopic-title", "objective", "domain", "display-timezone"):
+    for option in ("subtopic", "subtopic-title", "objective", "display-timezone"):
         init.add_argument(f"--{option}")
-    init.add_argument("--milestones", type=json.loads, metavar="JSON")
     init.add_argument("--allow-existing-topic", action="store_true")
+    append = command("append-subtopic", "append_subtopic", "Add a unit to an existing topic",
+                     "topic", "subtopic", "subtopic_title", "objective")
+    for writer in (init, append):
+        writer.add_argument("--domain")
+        writer.add_argument("--milestones", type=json.loads, metavar="JSON")
 
     checkpoint = command("checkpoint", "save_checkpoint", "Save resume and progress fields", "topic", "subtopic")
     checkpoint.add_argument("--expected-revision", type=int, required=True, help="Current subtopic progress revision")
@@ -89,7 +93,7 @@ def main(argv=None):
     auto_commit = options.pop("auto_commit", False)
     command = options.pop("command")
     method = options.pop("method")
-    if command in {"init-topic", "checkpoint", "evidence", "knowledge", "remove-knowledge-claim"}:
+    if command in {"init-topic", "append-subtopic", "checkpoint", "evidence", "knowledge", "remove-knowledge-claim"}:
         options["auto_commit"] = auto_commit
     try:
         result = getattr(LocalLearningOS(Path(instance)), method)(**options)

@@ -26,6 +26,25 @@ class CollaborationBoundaryTests(unittest.TestCase):
         self.assertIn("config/core.yaml", naming)
         self.assertIn("sequence_registry", naming)
 
+    def test_default_learning_names_are_descriptive_without_number_allocation(self):
+        config = yaml.safe_load((ROOT / "config/core.yaml").read_text(encoding="utf-8"))
+        routing = config["chat_routing"]
+        behavior = routing["conversation_name_behavior"]
+        self.assertFalse(behavior["allocate_sequence_by_default"])
+        self.assertEqual(set(routing["suggested_names"]), set(routing["numbered_suggested_names"]))
+        for role, plain in routing["suggested_names"].items():
+            with self.subTest(role=role):
+                self.assertNotIn("<Cxx>", plain)
+                self.assertEqual(plain + " | <Cxx>", routing["numbered_suggested_names"][role])
+        self.assertFalse(behavior["allocation_grants_writer_authority"])
+        self.assertTrue(behavior["fail_closed_on_allocation_error"])
+
+    def test_ordinary_turn_metadata_is_not_forced(self):
+        config = yaml.safe_load((ROOT / "config/core.yaml").read_text(encoding="utf-8"))
+        self.assertEqual("on_request_or_material_traceability_need",
+                         config["runtime"]["turn_metadata_visibility"]["ordinary_reply"])
+        self.assertTrue(config["time"]["require_reliable_source"])
+
     def test_core_governance_contract(self):
         config = yaml.safe_load((ROOT / "config/core.yaml").read_text(encoding="utf-8"))
         self.assertEqual(["validate"], config["governance"]["core_mutation"]["required_checks"])

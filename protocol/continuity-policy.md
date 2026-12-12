@@ -19,7 +19,7 @@ A materialized learning Branch may have:
 - lineage ID;
 - integer generation.
 
-Branch identity, physical `Cxx` conversation sequence, and conversation generation are distinct. A handoff may move work from physical `C01` to `C02` while also advancing generation, but the `Cxx` label itself neither determines nor authorizes the generation.
+Branch identity, optional physical `Cxx` conversation sequence, and conversation generation are distinct. Ordinary learning and resume do not require a numbered title. Existing handoff artifact navigation and identity formats remain unchanged; where an authorized handoff actually needs a physical navigation label, follow the naming policy. The `Cxx` label itself neither determines nor authorizes the generation.
 
 ## 2. Lifecycles
 

@@ -1,12 +1,12 @@
 ---
 protocol: runtime-core
-version: "0.5"
+version: "0.6"
 schema_compatibility: "0.3"
 ---
 
 # Learning OS Runtime Core
 
-1. Every assistant turn MUST expose a reliable ISO-8601 `observed_at` and a unique `round_id`.
+1. Ordinary assistant replies do not need to display `observed_at` or `round_id`; show them when requested or materially useful for traceability. Persisted Evidence and other trace-bearing artifacts MUST preserve the reliable ISO-8601 timestamps and source identifiers required by their applicable schemas and protocols. A source round reference, when recorded, must identify the actual turn; missing optional references remain unknown rather than invented. Existing Evidence admission, provenance and writer guards are unchanged.
 2. New learning sessions MUST bootstrap the minimum relevant persistent state from this repository.
 3. Current explicit user information overrides stale stored information. User-authoritative states include explicit goals, time budgets, constraints, subjective costs, explicit execution preferences, and reported background/history.
 4. GitHub explicit persistent state takes precedence over inferred Project memory for long-term state, unless current explicit information or valid new evidence supersedes it.

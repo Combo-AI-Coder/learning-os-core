@@ -37,11 +37,16 @@ It does not merge anything or change the Runtime-Control deployment pin.
 Use Python 3.12 (the current CI baseline); the aggregate test suite also needs
 Git on `PATH`. Install the declared Python dependencies from
 `requirements-dev.txt` in an isolated virtual environment. From the repository
-root, on POSIX:
+root on POSIX, run the validator and select tests for the affected behavior.
+This example targets the local learning engine.
 
     python -m venv ../learning-os-core-venv
     ../learning-os-core-venv/bin/python -m pip install -r requirements-dev.txt
     ../learning-os-core-venv/bin/python scripts/validate_learning_os.py . --core
+    ../learning-os-core-venv/bin/python -m unittest discover -s tests -p 'test_local_learning_os.py'
+
+To run the full suite locally:
+
     ../learning-os-core-venv/bin/python -m unittest discover -s tests -v
 
 On Windows PowerShell, first set `$env:PYTHONUTF8 = '1'` for the current
@@ -103,16 +108,18 @@ repository's `main` branch alone does not change the deployed Core.
 
 ## CI event coverage
 
-The full Linux and Windows validation jobs run for pull requests (including
-mergeable Draft PRs), pushes to `main`, and pushes of any tag name. Ordinary
-non-main branch pushes do not start a second copy of PR validation. Windows
-runs the full pytest suite across four parallel shards, each with a 90-minute
-limit. Linux validation has a 15-minute limit.
+Before proposing integration, run the Core validator and fast tests for the
+affected behavior. Changes to first-use or transport behavior also require the
+full `tests/test_first_use.py` suite locally or in CI.
 
-A branch without a PR has no automatic hosted validation. Before proposing
-integration, run the Core validator and full unit suite locally, then open or
-update a mergeable Draft PR for dual-platform CI. GitHub does not run
-`pull_request` workflows while a PR has merge conflicts.
+The required PR check is Ubuntu `validate` (15-minute limit). It runs on the
+merge result for mergeable PRs, including drafts. Resolve merge conflicts
+before expecting a `pull_request` run. Feature branch pushes alone do not
+trigger validation.
+
+Pushes to `main`, tag pushes and manual runs trigger both `validate` and the
+four Windows shards (90 minutes each). The `validate-windows` job aggregates
+their results.
 
 The source-contract tests in `tests/test_ci_workflow.py` guard the trigger mapping
 and workflow structure.
