@@ -253,7 +253,19 @@ class SyntheticFirstUseStore:
         self._write("slot.json", slot)
 
 
-def _documents(intent, *, stamp, lineage):
+def _prediction_goal_matches(intent: FirstUseIntent) -> bool:
+    """Default reference-host selection for explicitly stated next-token learning goals."""
+    goal = intent.goal.casefold()
+    return bool(re.search(
+        r"\bnext[- ]token (?:predict\w*|probabilit\w*|distribution\w*)\b"
+        r"|\bpredict(?:ing|s)? (?:the )?next (?:word|token)\b"
+        r"|预测下一个(?:词元|词|字|token)|下一个(?:词元|词|字|token)预测", goal,
+    ))
+
+
+def _documents(intent, *, stamp, lineage, lesson_matches=_prediction_goal_matches):
+    if lesson_matches(intent) is not True:
+        raise FirstUseRejected("unsupported_lesson_goal")
     t, u = intent.topic, intent.unit
     tp, sp = f"topics/{t}", f"topics/{t}/subtopics/{u}"
     curriculum = [{"domain": "modern-language-models", "curriculum_version": "0.2"}]
@@ -721,7 +733,8 @@ def assess_first_use_ux(
 class SyntheticFirstUseService:
     """Trusted installer reference for local synthetic repositories only."""
     def __init__(self, *, provider, locator, authority, store, write_admission,
-                 event: Callable[[str, dict], None] | None = None):
+                 event: Callable[[str, dict], None] | None = None,
+                 lesson_matches: Callable[[FirstUseIntent], bool] = _prediction_goal_matches):
         if not isinstance(provider, SyntheticPreparedGitProvider):
             raise FirstUseRejected("unsupported_provider")
         if not isinstance(authority, SyntheticFirstUseAuthority) or write_admission is None:
@@ -729,6 +742,8 @@ class SyntheticFirstUseService:
         self.provider, self.locator = provider, load_locator(locator)
         self.authority, self.store, self.admission = authority, store, write_admission
         self.event = event or (lambda _name, _receipt: None)
+        # Trusted host policy, never a field supplied by a learner or a writer.
+        self.lesson_matches = lesson_matches
         self.broker = RuntimeSessionBroker(provider, self.locator, write_admission=write_admission)
         self.guard = DeploymentGuard(provider)
 
@@ -844,7 +859,7 @@ class SyntheticFirstUseService:
             now = datetime.now(timezone.utc)
             stamp = now.isoformat(timespec="seconds").replace("+00:00", "Z")
             lineage = "first-use-" + secrets.token_hex(16)
-            documents = _documents(intent, stamp=stamp, lineage=lineage)
+            documents = _documents(intent, stamp=stamp, lineage=lineage, lesson_matches=self.lesson_matches)
             identity = self.provider.preflight_first_use(
                 self._slot()["repository_id"], self._slot()["canonical_ref"],
                 [*documents, _activation_document(documents)], operation_id=operation_id)

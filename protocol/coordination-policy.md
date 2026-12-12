@@ -21,7 +21,7 @@ A Hub is a logical operation class, not an irreplaceable physical chat. A dedica
 Logical Hub authority and physical Hub conversations are distinct. Materialize additional work surfaces only when they reduce real coordination/context cost.
 
 - A new Study Branch SHOULD be materialized when role-local work needs independent continuity, resume state, or writer boundaries beyond what the current Branch can safely carry. Do not create Practice or Deep-Dive Branches merely because those roles exist in the schema.
-- A dedicated Topic Hub conversation SHOULD normally be suggested/materialized when a Topic gains a second concurrently useful Study Branch, or when recurrent Hub-class structural decisions make delegated Hub operations materially cumbersome. Before that point, a Main Branch may host bounded delegated Topic-Hub-class operations without becoming the Topic Hub identity.
+- Suggest a dedicated Topic Hub conversation when recurring route conflicts, shared decisions or continuity needs make delegated coordination cumbersome. Independent Study Branches can continue in their own conversations. A Main Branch may host bounded delegated Topic-Hub-class operations without becoming the Topic Hub identity.
 - A Global Hub SHOULD be materialized when multiple active Topics create a real cross-Topic coordination need such as shared weekly-budget allocation, competing deadlines, prerequisite reuse, or route prioritization. The mere existence of a second Topic does not require an empty Global Hub if no cross-Topic decision exists.
 - Materializing a Hub does not grant it a Study Branch generation and does not transfer Branch-local writer authority. Hub decisions and Branch writes continue to obey their own canonical ownership/concurrency rules.
 

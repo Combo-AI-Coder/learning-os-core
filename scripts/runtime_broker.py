@@ -46,6 +46,9 @@ from scripts.runtime_adapter import (
 )
 from scripts.validate_learning_os import (
     DeploymentBinding,
+    dropped_checkpoint_milestones,
+    evidence_source_problem,
+    targets_capability,
     instance_expected_types,
     instance_generic_write_mode,
     instance_generic_write_role_rule,
@@ -2506,6 +2509,8 @@ class RuntimeSessionBroker:
         )
         candidate["current"] = candidate_current
         candidate["resume"] = candidate_resume
+        if dropped_checkpoint_milestones(candidate):
+            raise GuardRejected("learning checkpoint references a dropped milestone")
         try:
             content = yaml.safe_dump(
                 candidate, sort_keys=False, allow_unicode=True
@@ -2732,6 +2737,11 @@ class RuntimeSessionBroker:
                         existing_matches = True
                     else:
                         self._assert_new_evidence_observation(candidate, content)
+                        problem = evidence_source_problem(
+                            [candidate], lambda key: self._read_cited_evidence(state, authority.snapshot, key),
+                        )
+                        if problem:
+                            raise GuardRejected(problem[1])
 
                     core = self.provider.materialize(
                         state.deployment.core_repository_id,
@@ -2878,6 +2888,22 @@ class RuntimeSessionBroker:
                     result[(domain, concept, capability, side)] = tuple(values)
         return result
 
+    def _read_cited_evidence(self, state, snapshot, evidence_id):
+        path = _relative_path(f"evidence/{evidence_id}.yaml", "Knowledge Evidence reference")
+        if instance_expected_types(path) != ("evidence",):
+            raise GuardRejected("Knowledge Evidence reference is not a canonical Evidence path")
+        if not state.policy.may_read(path):
+            raise GuardRejected("Knowledge Evidence reference is outside the session read capability policy")
+        try:
+            text, _ = self.provider.read_materialized_text(snapshot, path)
+            evidence = _load_candidate_yaml(text, "Knowledge Evidence reference")
+        except (ResolutionError, yaml.YAMLError) as exc:
+            raise GuardRejected(f"Knowledge Evidence reference {evidence_id!r} is unreadable") from exc
+        if (not isinstance(evidence, dict) or evidence.get("document_type") != "evidence"
+                or evidence.get("id") != evidence_id):
+            raise GuardRejected(f"Knowledge Evidence reference {evidence_id!r} has invalid identity")
+        return evidence
+
     def _assert_new_knowledge_evidence_relevant(
         self,
         *,
@@ -2906,60 +2932,18 @@ class RuntimeSessionBroker:
             )
 
         evidence_cache: dict[str, dict] = {}
+
+        def lookup(key):
+            if key not in evidence_cache:
+                if len(evidence_cache) >= KNOWLEDGE_RECONCILE_MAX_NEW_EVIDENCE_REFS:
+                    raise GuardRejected("Knowledge reconciliation exceeds the Evidence read bound")
+                evidence_cache[key] = self._read_cited_evidence(state, snapshot, key)
+            return evidence_cache[key]
+
         for key, evidence_id in pending:
             domain, concept, capability, side = key
-            evidence_path = _relative_path(
-                f"evidence/{evidence_id}.yaml",
-                "Knowledge Evidence reference",
-            )
-            if instance_expected_types(evidence_path) != ("evidence",):
-                raise GuardRejected(
-                    "Knowledge Evidence reference is not a canonical Evidence path"
-                )
-            if not state.policy.may_read(evidence_path):
-                raise GuardRejected(
-                    "Knowledge Evidence reference is outside the session read capability policy"
-                )
-            evidence = evidence_cache.get(evidence_id)
-            if evidence is None:
-                try:
-                    evidence_text, _ = self.provider.read_materialized_text(
-                        snapshot, evidence_path
-                    )
-                    evidence = _load_candidate_yaml(
-                        evidence_text, "Knowledge Evidence reference"
-                    )
-                except (ResolutionError, yaml.YAMLError) as exc:
-                    raise GuardRejected(
-                        f"Knowledge Evidence reference {evidence_id!r} is unreadable"
-                    ) from exc
-                if not isinstance(evidence, dict):
-                    raise GuardRejected(
-                        f"Knowledge Evidence reference {evidence_id!r} has invalid identity"
-                    )
-                evidence_cache[evidence_id] = evidence
-            if (
-                evidence.get("document_type") != "evidence"
-                or evidence.get("id") != evidence_id
-            ):
-                raise GuardRejected(
-                    f"Knowledge Evidence reference {evidence_id!r} has invalid identity"
-                )
-            expected_target = {
-                "type": "capability",
-                "domain": domain,
-                "concept": concept,
-                "capability": capability,
-            }
-            targets = evidence.get("targets")
-            if not isinstance(targets, list) or not any(
-                isinstance(target, dict)
-                and all(
-                    target.get(field) == value
-                    for field, value in expected_target.items()
-                )
-                for target in targets
-            ):
+            evidence = lookup(evidence_id)
+            if not targets_capability(evidence, domain, concept, capability):
                 raise GuardRejected(
                     f"Knowledge Evidence reference {evidence_id!r} does not exactly target "
                     f"{domain}/{concept}/{capability}"
@@ -2978,6 +2962,15 @@ class RuntimeSessionBroker:
                     f"Knowledge Evidence reference {evidence_id!r} direction "
                     f"{direction!r} cannot populate {side}"
                 )
+
+        # Include retained citations on the same claim, even across directions.
+        # A withdrawal with no new citations need not regain read access to old records.
+        for target in dict.fromkeys(key[:3] for key, _ in pending):
+            records = (lookup(ref) for side in ("support", "challenge")
+                       for ref in candidate_refs.get((*target, side), ()))
+            problem = evidence_source_problem(records, lookup)
+            if problem:
+                raise GuardRejected(problem[1])
 
     def reconcile_knowledge(
         self,

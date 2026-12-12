@@ -26,7 +26,7 @@ Weekly planning is sparse, but it SHOULD become active rather than remain indefi
 
 At the first substantive learning/planning interaction in a new calendar week, if no current Weekly window exists and either a learner-global weekly budget or an active Topic `desired_hours_per_week` is known, a Hub-class operation SHOULD propose and normally materialize the current Weekly window unless the learner has opted out of weekly planning.
 
-If that activation is missed, interrupted, or cannot be completed, the candidate MUST remain pending: on later substantive bootstrap/resume/planning turns in the same calendar week, while no current Weekly window exists and the learner has not explicitly deferred or opted out, the system SHOULD retry the activation path rather than treating the one-time first-turn opportunity as consumed. A missed activation MUST NOT make the rest of the week permanently unplanned.
+If activation is missed or interrupted, keep the candidate pending for later substantive bootstrap, resume or planning turns in the same week until materialized, deferred or declined. Recheck feasibility quietly. Ask again about an unchanged blocker only if the learner requests planning or the answer would change the current learning decision. When new information resolves the blocker, resume planning under the applicable authority. An unrelated short lesson can proceed while planning is pending.
 
 - With one active Topic, a Topic-Hub-class operation MAY perform this weekly planning without materializing a Global Hub.
 - With multiple active Topics or any cross-Topic allocation decision, use Global-Hub-class reconciliation.

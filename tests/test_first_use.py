@@ -355,8 +355,9 @@ class FirstUseTests(unittest.TestCase):
         old_trace = self.provider.first_use_trace[:]
         provider = self.new_provider()
         restarted = self.new_service(provider=provider)
-        self.assertEqual("applied", restarted.inspect("operation-a", self.receiver, self.intent).status)
-        result = self.apply(restarted)
+        recovered = FirstUseIntent(**self.store.read()["manifest"]["intent"])
+        self.assertEqual("applied", restarted.inspect("operation-a", self.receiver, recovered).status)
+        result = restarted.apply("operation-a", self.receiver, recovered)
         self.assertEqual("active", result.status)
         self.assert_ten_transitions()
         self.assertEqual(pending, self.store.read()["steps"][step_index])
@@ -836,6 +837,18 @@ class FirstUseTests(unittest.TestCase):
             self.prepare()
         self.assertFalse(any(e[0] == "publish_start" for e in self.provider.first_use_trace))
         self.assertEqual(self.baseline, self.head())
+
+    def test_unrelated_goal_never_reaches_setup_or_reserves_the_first_slot(self):
+        goal = FirstUseIntent(TOPIC, "Prediction and context", "Compare triangles using side ratios.")
+        receiver = self.authority.authorize(principal="synthetic-learner", surface="synthetic-cli",
+            operation_id="operation-geometry", intent=goal, locator=self.locator)
+        with mock.patch.object(self.provider, "preflight_first_use") as preflight:
+            with self.assertRaisesRegex(FirstUseRejected, "unsupported_lesson_goal"):
+                self.service.prepare("operation-geometry", receiver, goal)
+            preflight.assert_not_called()
+        self.assertIsNone(self.store.read())
+        self.assertIsNone(self.store.inspect_slot(self.service._slot(), self.authority.binding(self.receiver)))
+        self.assertEqual(self.head(), self.baseline)
 
     def test_unsafe_and_oversized_intents_are_rejected(self):
         for topic in ("../outside", "CON", ".git", "unit/child", "nul"):
