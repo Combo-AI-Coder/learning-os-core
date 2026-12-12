@@ -59,6 +59,14 @@ chat_routing:
       - deep_dive
     lineage_generation_when_materialized: true
   suggested_names:
+    learning_os: "000 | Learning OS"
+    learning_hub: "001 | Learning Hub"
+    topic_hub: "010 | <Topic> | Hub"
+    learning_main: "011 | <Topic> | <Subtopic> | Main"
+    learning_practice: "012 | <Topic> | <Subtopic> | Practice"
+    learning_deep_dive: "013 | <Topic> | <Subtopic> | Deep Dive"
+    model_review: "900 | Model Review"
+  numbered_suggested_names:
     learning_os: "000 | Learning OS | <Cxx>"
     learning_hub: "001 | Learning Hub | <Cxx>"
     topic_hub: "010 | <Topic> | Hub | <Cxx>"
@@ -70,6 +78,8 @@ chat_routing:
     suggest_on_first_turn: true
     resolve_identity_before_suggestion: true
     template_source: chat_routing.suggested_names
+    numbered_template_source: chat_routing.numbered_suggested_names
+    allocate_sequence_by_default: false
     conversation_sequence_label: Cxx
     conversation_sequence_independent_of_generation: true
     sequence_registry: runtime/ui/conversation-sequences.yaml
@@ -93,6 +103,8 @@ time:
 # legacy V0.3). Deployment-bound routing (persistent_store, project lineage
 # control paths, bootstrap documents) is NOT Core-owned and is absent here.
 runtime:
+  turn_metadata_visibility:
+    ordinary_reply: on_request_or_material_traceability_need
   state_update_visibility:
     learning_chat: important_only
     model_review: detailed

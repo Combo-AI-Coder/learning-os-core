@@ -15,7 +15,7 @@ from scripts.local_learning_os import LocalLearningOS
 
 
 SERVER = Path(__file__).resolve().parents[1] / "scripts" / "learning_os_mcp.py"
-NAMES = {"list_learning_state", "get_learning_context", "init_topic",
+NAMES = {"list_learning_state", "get_learning_context", "init_topic", "append_subtopic",
          "save_checkpoint", "record_evidence", "read_evidence", "reconcile_knowledge", "remove_knowledge_claim"}
 
 
@@ -66,6 +66,9 @@ class LearningOSMCPTest(unittest.TestCase):
         self.assertCountEqual(reference["required"], ref)
         self.assertEqual(reference["properties"]["type"]["const"], ref["type"])
         self.assertFalse(reference["additionalProperties"])
+        append = next(t["inputSchema"] for t in tools if t["name"] == "append_subtopic")
+        self.assertCountEqual(append["required"], ["topic", "subtopic", "subtopic_title", "objective"])
+        self.assertNotIn("completion_basis", append["properties"]["milestones"]["items"]["properties"])
 
         for writer in ("cli", "mcp"):
             with self.subTest(writer=writer):
@@ -92,6 +95,22 @@ class LearningOSMCPTest(unittest.TestCase):
                 self.assertTrue(any(edge["from"] == "probability.logits_softmax_cross_entropy"
                                     and edge["to"] == asset["node_id"] and edge["relation"] == "requires"
                                     for edge in curriculum["edges"]))
+                links = [dict(id="rank", title="Rank losses", curriculum_refs=[ref])]
+                if writer == "cli":
+                    cli("append-subtopic", topic, "ranking", "Ranking", "Rank predictions",
+                        "--milestones", json.dumps(links))
+                    added = call("get_learning_context", topic=topic, subtopic="ranking")
+                else:
+                    call("append_subtopic", topic=topic, subtopic="ranking", subtopic_title="Ranking",
+                         objective="Rank predictions", milestones=links)
+                    added = cli("context", topic, "ranking")
+                self.assertEqual(added["goal"], context["goal"])
+                self.assertEqual(added["topic_plan"], context["topic_plan"])
+                self.assertEqual(added["subtopic_definition"]["subtopic"]["title"], "Ranking")
+                plan = added["subtopic_plan"]["plan"]
+                self.assertEqual(plan["objective"], "Rank predictions")
+                self.assertEqual(plan["milestones"][0]["curriculum_refs"], [ref])
+                self.assertEqual(added["curriculum_assets"], context["curriculum_assets"])
         self.assertTrue(cli("validate")["ok"])
 
     def exchange(self, framed):
@@ -255,9 +274,9 @@ class LearningOSMCPTest(unittest.TestCase):
         created, = exchange(("init_topic", topic))
         self.assertIn("Goal recorded", created["message"])
         self.assertIsNone(created["checkpoint_target"])
-        self.assertIn("allow_existing_topic=true", created["next_action"])
+        self.assertIn("append_subtopic", created["next_action"])
         started, saved, _ = exchange(
-            ("init_topic", topic | unit | {"allow_existing_topic": True}),
+            ("append_subtopic", dict(unit, subtopic_title="Continuations", objective="Compare prompts")),
             ("save_checkpoint", dict(unit, expected_revision=1, return_point=point, ready_next=[point])),
             ("init_topic", topic | detour | {"allow_existing_topic": True}),
         )
