@@ -299,6 +299,20 @@ class ValidatorTests(unittest.TestCase):
         errors = [f.render() for f in findings if f.severity == "error"]
         self.assertEqual([], errors)
 
+    def test_cli_requires_a_single_explicit_mode_and_preserves_legacy_validation(self):
+        temp, root = self.make_repo()
+        self.addCleanup(temp.cleanup)
+        write_yaml(root, "config/project.yaml", valid_project_config())
+        write_yaml(root, "domains/domain-a/curriculum.yaml", valid_curriculum())
+        valid_topic_bundle(root)
+        for flags in ([], ["--legacy", "--core"]):
+            with self.subTest(flags=flags), patch("sys.argv", ["validate", str(root), *flags]), \
+                    patch("sys.stderr"), self.assertRaises(SystemExit) as error:
+                validator_module.main()
+            self.assertEqual(error.exception.code, 2)
+        with patch("sys.argv", ["validate", str(root), "--legacy"]):
+            self.assertEqual(validator_module.main(), 0)
+
     # PASS fixtures
     def test_current_canonical_document_type_allowlist_matches_schema(self):
         self.assertEqual(EXPECTED_LEGACY_CANONICAL_DOCUMENT_TYPES, LEGACY_CANONICAL_DOCUMENT_TYPES)

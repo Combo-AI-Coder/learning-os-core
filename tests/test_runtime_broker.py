@@ -1190,6 +1190,68 @@ class RuntimeSessionBrokerTests(unittest.TestCase):
         ))
         self.assertFalse(any(call[0] == "update" for call in self.provider.calls))
 
+    def seed_linked_interpretation(self, *, direction="support", source_id=KNOWLEDGE_EVIDENCE_ID):
+        path = self.seed_knowledge_evidence(evidence_id="evi-report", direction=direction)
+        document = yaml.safe_load(self.provider.docs[path])
+        document["observation"].update(kind="reinterpretation", source_evidence_id=source_id)
+        self.provider.docs[path] = yaml.safe_dump(document, sort_keys=False)
+        return path
+
+    def test_reconcile_knowledge_rejects_same_occurrence_across_old_and_new_citations(self):
+        self.seed_knowledge_evidence()
+        self.provider.docs[READ_PATH] = knowledge_candidate(revision=1)
+        self.policy = RuntimeCapabilityPolicy(readable_roots=("learner", "evidence"), writable_roots=(READ_PATH,))
+        session = self.open()
+        for direction in ("support", "challenge"):
+            self.seed_linked_interpretation(direction=direction)
+            candidate = yaml.safe_load(knowledge_candidate())
+            refs = candidate["concepts"]["token-identity"]["capabilities"]["explanation"]["evidence_refs"]
+            refs[direction].append("evi-report")
+            with self.subTest(direction=direction), self.assertRaisesRegex(GuardRejected, "one observation"):
+                self.broker.reconcile_knowledge(session, content=yaml.safe_dump(candidate),
+                                                expected_blob_sha="e" * 40, message="One response")
+        self.assertFalse(any(call[0] == "update" for call in self.provider.calls))
+        self.seed_linked_interpretation()
+        self.assertTrue(self.broker.reconcile_knowledge(session, content=knowledge_candidate(evidence_id="evi-report"),
+                        expected_blob_sha="e" * 40, message="Cite the reassessment alone").applied)
+
+    def test_retained_reinterpretation_and_new_original_still_conflict(self):
+        self.seed_knowledge_evidence()
+        self.seed_linked_interpretation()
+        self.provider.docs[READ_PATH] = knowledge_candidate(revision=1, evidence_id="evi-report")
+        self.policy = RuntimeCapabilityPolicy(readable_roots=("learner", "evidence"), writable_roots=(READ_PATH,))
+        session = self.open()
+        candidate = yaml.safe_load(knowledge_candidate())
+        refs = candidate["concepts"]["token-identity"]["capabilities"]["explanation"]["evidence_refs"]
+        refs["support"].append("evi-report")
+        with self.assertRaises(GuardRejected):
+            self.broker.reconcile_knowledge(session, content=yaml.safe_dump(candidate),
+                                            expected_blob_sha="e" * 40, message="Reject repeated observation")
+        self.assertFalse(any(call[0] == "update" for call in self.provider.calls))
+
+    def test_reconcile_knowledge_checks_original_read_authority_before_access(self):
+        original = self.seed_knowledge_evidence()
+        report = self.seed_linked_interpretation()
+        self.policy = RuntimeCapabilityPolicy(readable_roots=("learner", report), writable_roots=(READ_PATH,))
+        session = self.open()
+        self.provider.calls.clear()
+        with self.assertRaisesRegex(GuardRejected, "read capability"):
+            self.broker.reconcile_knowledge(session, content=knowledge_candidate(evidence_id="evi-report"),
+                                            expected_blob_sha="e" * 40, message="Missing original access")
+        reads = [row[3] for row in self.provider.calls if row[0] == "snapshot_read"]
+        self.assertIn(report, reads)
+        self.assertNotIn(original, reads)
+        self.assertFalse(any(row[0] == "update" for row in self.provider.calls))
+
+    def test_linked_evidence_rejects_missing_source_before_publication(self):
+        self.policy = RuntimeCapabilityPolicy(readable_roots=("learner", "evidence"), writable_roots=("evidence",))
+        session = self.open()
+        report = yaml.safe_load(typed_evidence(evidence_id="evi-new-report"))
+        report["observation"].update(kind="reinterpretation", source_evidence_id="evi-missing")
+        with self.assertRaisesRegex(GuardRejected, "unreadable"):
+            self.broker.create_evidence(session, content=yaml.safe_dump(report), message="Absent observation")
+        self.assertFalse(any(row[0] == "create" for row in self.provider.calls))
+
     def test_reconcile_knowledge_rejects_unrelated_new_evidence_target(self):
         self.seed_knowledge_evidence(concept="other-concept")
         self.policy = RuntimeCapabilityPolicy(
@@ -2660,6 +2722,22 @@ class RuntimeSessionBrokerTests(unittest.TestCase):
                     expected_blob_sha=CHECKPOINT_BLOB,
                     message="reject oversized checkpoint",
                 )
+
+    def test_save_learning_checkpoint_rejects_dropped_milestones(self):
+        progress = yaml.safe_load(checkpoint_progress())
+        progress["milestones"]["next-step"]["status"] = "dropped"
+        self.provider.docs[CHECKPOINT_PATH] = yaml.safe_dump(progress)
+        self.provider.blobs[CHECKPOINT_PATH] = CHECKPOINT_BLOB
+        self.provider.snapshot_extra_paths.add(CHECKPOINT_PATH)
+        self.provider.set_branch_registry(role="main", subtopic="unit")
+        self.policy = RuntimeCapabilityPolicy(readable_roots=("topics/synthetic",), writable_roots=(CHECKPOINT_PATH,))
+        session = self.open()
+        for current, point in ((["next-step"], None), ([], {"focus": "Compare", "milestone": "next-step"})):
+            with self.subTest(current=current, point=point), self.assertRaisesRegex(GuardRejected, "dropped"):
+                self.broker.save_learning_checkpoint(session, expected_blob_sha=CHECKPOINT_BLOB,
+                    checkpoint={"milestone": current, "return_point": point, "ready_next": []},
+                    message="Attempt to resume a retired step")
+        self.assertFalse(any(row[0] == "update" for row in self.provider.calls))
 
     def test_save_learning_checkpoint_rejects_unknown_current_milestone(self):
         self.provider.docs[CHECKPOINT_PATH] = checkpoint_progress()

@@ -15,6 +15,13 @@ validator, synthetic tests, and stable reusable domain templates. It contains
 no learner state, no Evidence, no Instance or deployment authority, and no
 credentials. All test fixtures are synthetic.
 
+## Local Learning OS
+
+Follow the [CLI and MCP quickstart](docs/local-mcp-quickstart.md) to try a
+geometry activity, save a checkpoint and resume it in a fresh session.
+You can revise a goal, switch units or reassess an observation without
+rebuilding the topic. Store the Instance in a separate directory.
+
 ## Manually run the validation CI
 
 In **Actions → Validate Learning OS Core → Run workflow**, use `main` for
@@ -34,7 +41,13 @@ It does not merge anything or change the Runtime-Control deployment pin.
 
 ## Offline validation and retained evidence
 
-Use Python 3.12 (the current CI baseline); the aggregate test suite also needs
+Choose the validation mode explicitly. Use `--core` for this checkout and
+the `--instance` or `--deployment` examples below for split snapshots.
+Use `--legacy` only for an archived single-repository layout.
+For local learning files use [the local CLI](docs/local-mcp-quickstart.md)
+and its `validate` command.
+
+Use Python 3.12 (the current CI baseline). The aggregate test suite also needs
 Git on `PATH`. Install the declared Python dependencies from
 `requirements-dev.txt` in an isolated virtual environment. From the repository
 root on POSIX, run the validator and select tests for the affected behavior.
@@ -69,6 +82,13 @@ covering scope/set/reset/inheritance on pre-seeded synthetic inputs.
 For trusted blank first-use results (inactive staging, activation, lost-response
 recovery, and isolated-context A/B sample), see the
 [Core #19 synthetic first-use evidence](docs/evaluations/core19-first-use-results.md).
+The reference uses fixed next-token prediction and context milestones.
+The synthetic host selects this lesson for explicit next-token prediction
+goals. Hosts can supply their own `lesson_matches` function for other phrasing
+or languages. Selection happens before a new setup. Recovery reuses the
+prepared documents and the original four-field intent. For unrelated subjects
+use the local quickstart to author your own activities. Local setup establishes
+no runtime binding or Main Branch authority.
 
 The V0.4-B2-B split-aware Instance surface validates a materialized Instance
 snapshot against a locally materialized Core snapshot plus an explicit
@@ -123,12 +143,6 @@ their results.
 
 The source-contract tests in `tests/test_ci_workflow.py` guard the trigger mapping
 and workflow structure.
-
-## Local Learning OS
-
-For local learning, the CLI and stdio MCP server work directly with an Instance
-directory. See the [local Learning OS quickstart](docs/local-mcp-quickstart.md)
-to create an Instance, resume a topic, or connect an MCP client.
 
 ## Thin reference host
 

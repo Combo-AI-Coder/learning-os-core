@@ -9,9 +9,9 @@ from pathlib import Path
 import sys
 
 if __package__:
-    from .local_learning_os import LocalLearningOS, SLUG_PATTERN, schema
+    from .local_learning_os import GitSaveError, LocalLearningOS, SLUG_PATTERN, schema
 else:
-    from local_learning_os import LocalLearningOS, SLUG_PATTERN, schema
+    from local_learning_os import GitSaveError, LocalLearningOS, SLUG_PATTERN, schema
 
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -22,6 +22,7 @@ STRINGS = {"type": "array", "items": TEXT}
 OBJECT = {"type": "object"}
 LEVEL = {"type": "string", "enum": sorted(schema.CONF)}
 STATUS = {"type": "string", "enum": sorted(schema.PLANNED)}
+REVISION = {"type": "integer", "minimum": 1}
 
 
 def _object(required=(), *, additional=False, **properties):
@@ -46,6 +47,9 @@ MILESTONE = _object(
 
 
 TOOLS = [
+    _tool("inspect_setup", "Check an interrupted Topic or unit setup without writing.",
+          _object(("topic",), topic=SLUG, subtopic=SLUG)),
+    _tool("validate_instance_local", "Check local files against Core. Does not establish runtime authority.", _object()),
     _tool("list_learning_state", "List topics, subtopics, resume positions, knowledge claims, and recent evidence IDs.",
           _object()),
     _tool("get_learning_context", "Read canonical learning state and recent scoped evidence. Selects a sole "
@@ -73,6 +77,20 @@ TOOLS = [
           _object(("topic", "subtopic", "subtopic_title", "objective"), topic=SLUG, subtopic=SLUG,
                   subtopic_title=TEXT, objective=TEXT, domain=SLUG,
                   milestones={"type": "array", "items": UNIT_MILESTONE}, auto_commit=BOOL)),
+    _tool("revise_goal", "Correct a Topic title or learner-stated purpose at the Goal revision. Keeps the route.",
+          _object(("topic", "expected_revision"), topic=SLUG, title=TEXT, purpose=TEXT,
+                  expected_revision=REVISION, auto_commit=BOOL) | {"anyOf": [{"required": ["title"]}, {"required": ["purpose"]}]}),
+    _tool("set_primary_subtopic", "Choose the main resume unit at the Topic Progress revision. Keeps all checkpoints.",
+          _object(("topic", "subtopic", "expected_revision"), topic=SLUG, subtopic=SLUG,
+                  expected_revision=REVISION, auto_commit=BOOL)),
+    _tool("revise_plan", "Adjust a Topic or unit route at its Plan and Progress revisions. Sequence lists every "
+          "non-dropped ID. Supply curriculum_refs by milestone ID only for a unit.",
+          _object(("topic", "expected_revision", "expected_progress_revision"), topic=SLUG, subtopic=SLUG,
+                  expected_revision=REVISION, expected_progress_revision=REVISION, suggested_sequence=STRINGS,
+                  expected_parent_revision={**REVISION, "description": "Rebase on this Goal or parent Plan revision."},
+                  add_milestones={"type": "array", "items": MILESTONE}, drop_milestones=STRINGS,
+                  curriculum_refs={"type": "object", "additionalProperties": UNIT_MILESTONE["properties"]["curriculum_refs"]},
+                  auto_commit=BOOL)),
     _tool("save_checkpoint", "Save resume and progress fields at the revision read from list or context.",
           _object(("topic", "subtopic", "return_point", "expected_revision"), topic=SLUG, subtopic=SLUG,
                   expected_revision={"type": "integer", "minimum": 1},
@@ -89,11 +107,16 @@ TOOLS = [
                   diagnosticity={**LEVEL, "default": "low"}, novelty={**LEVEL, "default": "low"},
                   confidence={**LEVEL, "default": "low"}, domain=SLUG, concept=TEXT,
                   capability=TEXT, objective=TEXT, assistance=TEXT, auto_commit=BOOL)),
+    _tool("reinterpret_evidence", "Link a new interpretation to an original observation. Reassess Knowledge separately.",
+          _object(("evidence_id", "domain", "concept", "capability", "summary", "direction", "diagnosticity", "confidence"),
+                  evidence_id=TEXT, domain=SLUG, concept=TEXT, capability=TEXT, summary=TEXT,
+                  direction={"type": "string", "enum": sorted(schema.EDIR - {"deferred"})},
+                  diagnosticity=LEVEL, confidence=LEVEL, auto_commit=BOOL)),
     _tool("reconcile_knowledge", "Update a capability claim with evidence that targets it and matches the cited direction. An empty reference list clears that side, while omission keeps existing references.",
           _object(("domain", "concept", "capability", "state", "confidence", "basis_summary"),
                   domain=SLUG, concept=TEXT, capability=TEXT,
                   state={"type": "string", "enum": sorted(schema.CAP)}, confidence=LEVEL, basis_summary=TEXT,
-                  expected_revision={"type": "integer", "minimum": 0, "description": "Use 0 to require a new knowledge file."},
+                  expected_revision={"type": "integer", "minimum": 0, "description": "Required for edits. Omit or use 0 for create-only."},
                   support_evidence_refs=STRINGS, challenge_evidence_refs=STRINGS, auto_commit=BOOL)),
     _tool("remove_knowledge_claim", "Remove one scoped claim at the current domain revision after deciding its "
           "basis was withdrawn. The original observations are preserved.",
@@ -121,6 +144,8 @@ def _call(engine, params, auto_commit):
             arguments = {"auto_commit": auto_commit, **arguments}
         result = getattr(engine, name)(**arguments)
         return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, allow_nan=False)}]}
+    except GitSaveError as exc:
+        return {"content": [{"type": "text", "text": json.dumps(exc.receipt)}], "isError": True}
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
         return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
 

@@ -639,6 +639,12 @@ source:
 
 Observation, interpretation, capability target, and learning context are distinct. Milestone completion is not evidence by itself. One observation MAY target multiple capabilities only when it has real diagnostic value for each.
 
+For a linked reassessment, local tools use `observation.kind: reinterpretation`
+and `observation.source_evidence_id` pointing to the original observation.
+The event time records the reassessment. Group reports by the same original
+ID when evaluating independent performances. Keep the original and all
+reports available for review before changing a capability judgment.
+
 Legacy `evt_*` evidence remains immutable and valid.
 
 The ordinary Runtime `create_evidence` operation admits a previously absent record only when `observation` is a non-blank string or a mapping with a non-blank string `summary`, and `observed_at` is a valid ISO 8601 date-time (string or YAML timestamp). Null, blank, date-only, and malformed times are rejected; the Runtime does not invent a missing time or timezone. The original scalar is checked before relying on parsed datetime normalization: time and offset hours must be below 24, and minutes/seconds below 60. Calendar/week-date and basic/extended ISO date-time forms remain supported. This minimum admission rule does not infer diagnosticity or validate the truth of the observation.

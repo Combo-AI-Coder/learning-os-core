@@ -163,6 +163,143 @@ def learning_handoff_identity_mismatches(runtime,generation_key,generation_recor
             mismatches.append(f"to_generation {target} has no materialized successor generation record")
     return mismatches
 
+def resolve_curriculum_node(curriculum, node):
+    """Return a canonical ID for a direct node or a supported one-hop alias."""
+    nodes = curriculum.get("nodes") or {}
+    if not isinstance(node, str):
+        return None
+    if node in nodes:
+        return node
+    alias = (curriculum.get("aliases") or {}).get(node)
+    if isinstance(alias, dict):
+        alias = alias.get("to") or alias.get("target") or alias.get("id")
+    return alias if isinstance(alias, str) and alias in nodes else None
+
+
+def targets_capability(evidence, domain, concept, capability):
+    targets = evidence.get("targets")
+    return isinstance(targets, list) and any(
+        isinstance(target, dict) and target.get("type") == "capability"
+        and target.get("domain") == domain and target.get("concept") == concept
+        and target.get("capability") == capability for target in targets
+    )
+
+
+def evidence_source_id(record):
+    """Legacy text observations are independent. A linked assessment must name its original."""
+    observation = record.get("observation")
+    if isinstance(observation, dict) and observation.get("kind") == "reinterpretation":
+        source = observation.get("source_evidence_id")
+        if not isinstance(source, str) or not source.strip() or source == record.get("id"):
+            return None
+        return source
+    return record.get("id")
+
+
+def evidence_source_problem(records, lookup):
+    """Check a single claim (both directions) or a new report using the caller's authorized view."""
+    seen = {}
+    for record in records:
+        source_id = evidence_source_id(record)
+        if not source_id:
+            return "invalid_source", "A reinterpretation requires a distinct original observation ID"
+        if source_id != record.get("id"):
+            source = lookup(source_id)
+            if source is None:
+                return "missing_reference", f"Missing original observation: {source_id}"
+            if (source.get("document_type") != "evidence" or source.get("id") != source_id
+                    or evidence_source_id(source) != source_id):
+                return "invalid_source", f"Not an original observation: {source_id}"
+            targets = record.get("targets")
+            if not isinstance(targets, list):
+                return "invalid_source", "Reinterpretation targets must be a list"
+            if source.get("targets"):
+                for target in targets:
+                    if isinstance(target, dict) and target.get("type") == "capability" and not targets_capability(
+                        source, target.get("domain"), target.get("concept"), target.get("capability")
+                    ):
+                        return "invalid_source", f"Mismatched original observation target: {source_id}"
+        # Older snapshots can repeat an identical ID. Preserve access for the
+        # existing normalization operation. Distinct records sharing a source
+        # must never be treated as separate performances on one claim.
+        if seen.setdefault(source_id, record["id"]) != record["id"]:
+            return "duplicate_source", f"Multiple citations of one observation: {source_id}"
+    return None
+
+
+def dropped_checkpoint_milestones(progress):
+    """Return retired IDs explicitly attached to the current position, including old scalar forms."""
+    current = progress.get("current")
+    attached = current.get("milestone") if isinstance(current, dict) else None
+    keys = list(attached) if isinstance(attached, list) else [attached]
+    resume = progress.get("resume")
+    point = resume.get("return_point") if isinstance(resume, dict) else None
+    if isinstance(point, dict):
+        keys.append(point.get("milestone"))
+    states = progress.get("milestones") or {}
+    return {key for key in keys if isinstance(key, str) and isinstance(states.get(key), dict)
+            and states[key].get("status") == "dropped"}
+
+
+def check_learning_refs(validator, path, doc):
+    """Both layouts resolve against their own admitted documents and effective curricula."""
+    kind = doc.get("document_type")
+    base = f"topics/{doc.get('topic')}"
+    if kind in ("topic_progress", "subtopic_progress"):
+        if kind == "subtopic_progress":
+            base += f"/subtopics/{doc.get('subtopic')}"
+            for key in sorted(dropped_checkpoint_milestones(doc)):
+                validator.error("reference.dropped_checkpoint", path, f"checkpoint references dropped milestone {key}")
+        plan = validator.docs.get(f"{base}/plan.yaml")
+        if plan and doc.get("plan_revision") != plan.get("revision"):
+            validator.error(f"revision.{kind}_plan", path,
+                            f"plan_revision != current {kind.split('_')[0]} plan revision")
+    elif kind in ("topic_plan", "subtopic_plan"):
+        plan = doc.get("plan") or {}
+        is_topic = kind == "topic_plan"
+        parent = validator.docs.get(f"{base}/goal.yaml" if is_topic else f"{base}/plan.yaml")
+        field = "goal_revision" if is_topic else "topic_plan_revision"
+        revision = (plan.get("based_on") or {}).get(field)
+        if parent and isinstance(revision, int) and revision > parent.get("revision", revision):
+            code = "revision.topic_plan_goal_future" if is_topic else "revision.subtopic_plan_topic_future"
+            validator.error(code, path, f"{field} points to future revision")
+        if not is_topic:
+            for milestone in plan.get("milestones") or []:
+                for ref in (milestone or {}).get("curriculum_refs") or []:
+                    if not isinstance(ref, dict) or ref.get("type") != "curriculum_node":
+                        continue
+                    domain, node = ref.get("domain"), ref.get("id")
+                    curriculum = validator.curricula.get(domain) if isinstance(domain, str) else None
+                    if not curriculum:
+                        validator.error("reference.curriculum_domain", path, f"missing curriculum {domain}")
+                    elif resolve_curriculum_node(curriculum, node) is None:
+                        validator.error("reference.curriculum_node", path, f"unresolved curriculum node {domain}:{node}")
+    elif kind in ("evidence", "learner_knowledge"):
+        def lookup(key):
+            if key in validator.evidence:
+                return validator.docs.get(f"evidence/{key}.yaml")
+            return None
+
+        if kind == "evidence":
+            problem = evidence_source_problem([doc], lookup)
+            if problem:
+                validator.error(f"reference.{problem[0]}", path, problem[1])
+            return
+        for concept, record in (doc.get("concepts") or {}).items():
+            for capability, claim in ((record or {}).get("capabilities") or {}).items():
+                cited = []
+                for side in ("support", "challenge"):
+                    for ref in ((claim or {}).get("evidence_refs") or {}).get(side) or []:
+                        evidence = lookup(ref) if isinstance(ref, str) else None
+                        if evidence is None:
+                            validator.error("reference.evidence_missing", path, f"{concept}.{capability} -> {ref}")
+                        else:
+                            cited.append(evidence)
+                problem = evidence_source_problem(cited, lookup)
+                if problem:
+                    validator.error(f"reference.{problem[0]}", path, f"{concept}.{capability}: {problem[1]}")
+
+
 class Validator:
     def __init__(self,root:Path): self.root=root.resolve(); self.docs={}; self.findings=[]; self.evidence=set(); self.curricula={}; self.schema_blocked=set()
     def error(self,c,p,m): self.findings.append(Finding("error",c,p,m))
@@ -247,35 +384,9 @@ class Validator:
                     for x in d.get(s)or[]:
                         if isinstance(x,dict) and "status" in x:self.enum(p,f"{s}.{x.get('id')}.status",x.get("status"),PLANNED)
     def refs(self):
-        for p,d in self.docs.items():
-            if p in self.schema_blocked:continue
-            t=d.get("document_type")
-            if t=="topic_progress":
-                q=self.docs.get(f"topics/{d.get('topic')}/plan.yaml")
-                if q and d.get("plan_revision")!=q.get("revision"):self.error("revision.topic_progress_plan",p,"plan_revision != current topic plan revision")
-            elif t=="subtopic_progress":
-                q=self.docs.get(f"topics/{d.get('topic')}/subtopics/{d.get('subtopic')}/plan.yaml")
-                if q and d.get("plan_revision")!=q.get("revision"):self.error("revision.subtopic_progress_plan",p,"plan_revision != current subtopic plan revision")
-            elif t=="topic_plan":
-                q=self.docs.get(f"topics/{d.get('topic')}/goal.yaml");r=((d.get("plan")or{}).get("based_on")or{}).get("goal_revision")
-                if q and isinstance(r,int) and r>q.get("revision",r):self.error("revision.topic_plan_goal_future",p,"goal_revision points to future revision")
-            elif t=="subtopic_plan":
-                q=self.docs.get(f"topics/{d.get('topic')}/plan.yaml");r=((d.get("plan")or{}).get("based_on")or{}).get("topic_plan_revision")
-                if q and isinstance(r,int) and r>q.get("revision",r):self.error("revision.subtopic_plan_topic_future",p,"topic_plan_revision points to future revision")
-                for m in (d.get("plan")or{}).get("milestones")or[]:
-                    for r in (m or{}).get("curriculum_refs")or[]:
-                        if not isinstance(r,dict) or r.get("type")!="curriculum_node":continue
-                        c=self.curricula.get(r.get("domain"));n=r.get("id")
-                        if not c:self.error("reference.curriculum_domain",p,f"missing curriculum {r.get('domain')}");continue
-                        nodes,aliases=c.get("nodes")or{},c.get("aliases")or{};a=aliases.get(n)
-                        if isinstance(a,dict):a=a.get("to")or a.get("target")or a.get("id")
-                        if n not in nodes and (not isinstance(a,str) or a not in nodes):self.error("reference.curriculum_node",p,f"unresolved curriculum node {r.get('domain')}:{n}")
-            elif t=="learner_knowledge":
-                for c,x in (d.get("concepts")or{}).items():
-                    for a,y in ((x or{}).get("capabilities")or{}).items():
-                        for side in ("support","challenge"):
-                            for r in ((y or{}).get("evidence_refs")or{}).get(side)or[]:
-                                if r not in self.evidence:self.error("reference.evidence_missing",p,f"{c}.{a} -> {r}")
+        for path, doc in self.docs.items():
+            if path not in self.schema_blocked:
+                check_learning_refs(self, path, doc)
     @staticmethod
     def prod(s):return s in {"learning_os","learning_hub","model_review"} or bool(re.fullmatch(r"(?:topic_hub:[^:]+|learning_(?:main|practice|deep_dive):[^:]+:[^:]+)",s))
     def sequence(self):
@@ -1193,36 +1304,8 @@ class InstanceValidator:
                     for x in d.get(s)or[]:
                         if isinstance(x,dict) and "status" in x:self.enum(p,f"{s}.{x.get('id')}.status",x.get("status"),PLANNED)
     def refs(self):
-        # 与 legacy refs() 相同的语义检查，但 curriculum 解析针对
-        # effective view（Core base + Instance extension 合并视图）。
-        for p,d in self.docs.items():
-            t=d.get("document_type")
-            if t=="topic_progress":
-                q=self.docs.get(f"topics/{d.get('topic')}/plan.yaml")
-                if q and d.get("plan_revision")!=q.get("revision"):self.error("revision.topic_progress_plan",p,"plan_revision != current topic plan revision")
-            elif t=="subtopic_progress":
-                q=self.docs.get(f"topics/{d.get('topic')}/subtopics/{d.get('subtopic')}/plan.yaml")
-                if q and d.get("plan_revision")!=q.get("revision"):self.error("revision.subtopic_progress_plan",p,"plan_revision != current subtopic plan revision")
-            elif t=="topic_plan":
-                q=self.docs.get(f"topics/{d.get('topic')}/goal.yaml");r=((d.get("plan")or{}).get("based_on")or{}).get("goal_revision")
-                if q and isinstance(r,int) and r>q.get("revision",r):self.error("revision.topic_plan_goal_future",p,"goal_revision points to future revision")
-            elif t=="subtopic_plan":
-                q=self.docs.get(f"topics/{d.get('topic')}/plan.yaml");r=((d.get("plan")or{}).get("based_on")or{}).get("topic_plan_revision")
-                if q and isinstance(r,int) and r>q.get("revision",r):self.error("revision.subtopic_plan_topic_future",p,"topic_plan_revision points to future revision")
-                for m in (d.get("plan")or{}).get("milestones")or[]:
-                    for r in (m or{}).get("curriculum_refs")or[]:
-                        if not isinstance(r,dict) or r.get("type")!="curriculum_node":continue
-                        c=self.curricula.get(r.get("domain"));n=r.get("id")
-                        if not c:self.error("reference.curriculum_domain",p,f"missing curriculum {r.get('domain')}");continue
-                        nodes,aliases=c.get("nodes")or{},c.get("aliases")or{};a=aliases.get(n)
-                        if isinstance(a,dict):a=a.get("to")or a.get("target")or a.get("id")
-                        if n not in nodes and (not isinstance(a,str) or a not in nodes):self.error("reference.curriculum_node",p,f"unresolved curriculum node {r.get('domain')}:{n}")
-            elif t=="learner_knowledge":
-                for c,x in (d.get("concepts")or{}).items():
-                    for a,y in ((x or{}).get("capabilities")or{}).items():
-                        for side in ("support","challenge"):
-                            for r in ((y or{}).get("evidence_refs")or{}).get(side)or[]:
-                                if r not in self.evidence:self.error("reference.evidence_missing",p,f"{c}.{a} -> {r}")
+        for path, doc in self.docs.items():
+            check_learning_refs(self, path, doc)
     def sequence(self):
         p="runtime/ui/conversation-sequences.yaml";d=self.docs.get(p)
         if not d:return
@@ -1784,16 +1867,18 @@ def load_trusted_provenance(path):
 def main():
     a=argparse.ArgumentParser(description="Learning OS deterministic validator")
     a.add_argument("root",nargs="?",default=".")
-    a.add_argument("--core",action="store_true",help="validate a materialized V0.4 Core plane snapshot (validate_core surface)")
-    a.add_argument("--instance",action="store_true",help="validate a materialized V0.4 Instance plane snapshot (validate_instance surface)")
-    a.add_argument("--deployment",action="store_true",help="validate a V0.4 split deployment (validate_deployment surface; synthetic offline snapshots)")
+    mode=a.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--legacy",action="store_true",help="validate the historical single-repository layout")
+    mode.add_argument("--core",action="store_true",help="validate a materialized V0.4 Core plane snapshot (validate_core surface)")
+    mode.add_argument("--instance",action="store_true",help="validate a materialized V0.4 Instance plane snapshot (validate_instance surface)")
+    mode.add_argument("--deployment",action="store_true",help="validate a V0.4 split deployment (validate_deployment surface; synthetic offline snapshots)")
     a.add_argument("--core-snapshot",default=None,help="materialized Core snapshot required by --instance/--deployment")
     a.add_argument("--deployment-binding",default=None,help="YAML file with the explicit trusted deployment binding required by --instance (synthetic fixture form)")
     a.add_argument("--control-snapshot",default=None,help="materialized Runtime-Control snapshot root required by --deployment")
     a.add_argument("--instance-snapshot",default=None,help="materialized Instance snapshot root required by --deployment")
     a.add_argument("--locator",default=None,help="YAML file with the trusted locator (external trust root) required by --deployment")
     a.add_argument("--provenance",default=None,help="YAML file with caller-supplied trusted snapshot provenance (control/core/instance repository_id[/commit_sha]) required by --deployment")
-    a.add_argument("--write-policy-fingerprint",action="store_true",help="print the write-policy fingerprint computed by this exact Core implementation")
+    mode.add_argument("--write-policy-fingerprint",action="store_true",help="print the write-policy fingerprint computed by this exact Core implementation")
     args=a.parse_args()
     if args.write_policy_fingerprint:
         print(instance_write_policy_fingerprint())

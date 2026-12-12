@@ -1,14 +1,36 @@
 """Synthetic first-use text admission, before grants or persisted effects."""
+from dataclasses import asdict
 import json
 import unittest
 from unittest import mock
 
-from scripts.first_use import FirstUseIntent, FirstUseRejected, SyntheticFirstUseAuthority
+import yaml
+
+from scripts.first_use import FirstUseIntent, FirstUseRejected, SyntheticFirstUseAuthority, _documents
 from scripts.runtime_adapter import load_locator
 from tests.test_runtime_broker import locator
 
 
 class FirstUseInputValidationTests(unittest.TestCase):
+    def test_legacy_intent_round_trip_and_host_lesson_selection(self):
+        intent = FirstUseIntent("synthetic", "Prediction", "Explain conditional next-token prediction.")
+        fields = json.loads(json.dumps(asdict(intent)))
+        self.assertEqual(set(fields), {"topic", "title", "goal", "unit"})
+        restored = FirstUseIntent(**fields)
+        self.assertEqual(restored, intent)
+        args = dict(stamp="2026-01-01T00:00:00Z", lineage="synthetic")
+        self.assertEqual(_documents(restored, **args), _documents(intent, **args))
+        other = FirstUseIntent("synthetic", "Prediction", "Compare triangles")
+        with self.assertRaisesRegex(FirstUseRejected, "unsupported_lesson_goal"):
+            _documents(other, **args)
+        translated = FirstUseIntent("synthetic", "Langage", "Prédire la suite d’une phrase.")
+        selected = mock.Mock(return_value=True)
+        documents = _documents(translated, lesson_matches=selected, **args)
+        selected.assert_called_once_with(translated)
+        self.assertEqual(yaml.safe_load(documents[1][1])["goal"]["purpose"]["value"], translated.goal)
+        with self.assertRaises(TypeError):
+            FirstUseIntent(**fields, lesson_matches=True)
+
     def test_json_surrogate_intents_return_stable_rejection(self):
         for field in ('title', 'goal'):
             for escape in ('\\ud800', '\\udfff', 'before\\ud800after'):

@@ -14,7 +14,9 @@ from unittest.mock import patch
 
 import yaml
 
-from scripts.local_learning_os import LocalLearningOS
+from scripts.local_learning_os import LocalLearningOS, _atomic_write
+from scripts.learning_os_mcp import _call
+from tests.test_validator import valid_sequence_registry
 from scripts.validate_learning_os import validate_instance
 
 
@@ -39,12 +41,18 @@ class LocalLearningOSTest(unittest.TestCase):
 
     def test_blank_instance_lifecycle_and_validation(self):
         self.assertFalse(self.engine.list_learning_state()["initialized"])
-        self.assertEqual(len(self.initialize()["changed_paths"]), 7)
+        created = self.initialize()
+        self.assertEqual(len(created["changed_paths"]), 7)
+        self.assertEqual(created["mode"], "local")
+        self.assertEqual(created["runtime_authority"], "not_checked")
+        self.assertTrue(created["yaml_saved"])
+        self.assertEqual(created["git_status"], "not_requested")
         self.assertTrue(self.engine.list_learning_state()["initialized"])
         context = self.engine.get_learning_context("geometry")
         self.assertEqual(context["subtopic"], "triangles")
         self.assertTrue(context["teaching_guidance"])
         self.assertEqual(context["subtopic_progress"]["current"]["milestone"], ["angles"])
+        self.assertEqual(context["resume_hint"]["milestone"], "angles")
         with patch("scripts.local_learning_os.datetime") as clock:
             clock.now.side_effect = [datetime(2026, 1, 1, minute=m, tzinfo=UTC) for m in (0, 1)]
             first = self.engine.record_evidence("geometry", "triangles", summary="Used an angle comparison",
@@ -72,6 +80,7 @@ class LocalLearningOSTest(unittest.TestCase):
         self.assertEqual(state["evidence"], {"total_count": 2, "latest_ids": [second, first]})
         context = reloaded.get_learning_context("geometry", recent_evidence_limit=1, include_teaching_guidance=False)
         self.assertNotIn("teaching_guidance", context)
+        self.assertEqual(context["knowledge_cues"], state["knowledge"])
         self.assertEqual([record["id"] for record in context["recent_evidence"]], [second])
         claim = context["knowledge"]["geometry"]["concepts"]["similarity"]["capabilities"]["explanation"]
         self.assertEqual(claim["evidence_refs"]["support"], [first])
@@ -86,6 +95,295 @@ class LocalLearningOSTest(unittest.TestCase):
             content.decode("utf-8")
             self.assertFalse(content.startswith(b"\xef\xbb\xbf"))
             self.assertNotIn(b"\r", content)
+
+    def test_resume_leaves_numbering_optional_and_preserves_historical_repairs(self):
+        self.initialize()
+        registry = self.root / "runtime/ui/conversation-sequences.yaml"
+        self.assertFalse(registry.exists())
+        old = yaml.safe_dump(valid_sequence_registry(with_repair=True)).encode()
+        registry.parent.mkdir(parents=True)
+        registry.write_bytes(old)
+        self.engine.save_checkpoint("geometry", "triangles", expected_revision=1, return_point="Match angles")
+        receipt = self.engine.record_evidence("geometry", "triangles", summary="Matched the labeled pair")
+        reopened = LocalLearningOS(self.root)
+        evidence, = reopened.get_learning_context("geometry")["recent_evidence"]
+        self.assertEqual(evidence["id"], receipt["evidence_id"])
+        self.assertIsNotNone(datetime.fromisoformat(evidence["observed_at"]).tzinfo)
+        self.assertTrue(reopened.validate_instance_local()["ok"])
+        self.assertEqual(registry.read_bytes(), old)
+
+    def test_checkpoint_no_change_checks_version_and_schema_before_skipping_git(self):
+        self.initialize()
+        args = dict(topic="geometry", subtopic="triangles", return_point="Match angles", ready_next=["Compare sides"],
+                    milestone_updates={"angles": "completed"}, current_milestone=["similarity"], blockers=[])
+        saved = self.engine.save_checkpoint(**args, expected_revision=1)
+        path = self.root / PROGRESS
+        before = path.read_bytes()
+        with patch("scripts.local_learning_os.subprocess.run") as git:
+            same = self.engine.save_checkpoint(**args, expected_revision=2, auto_commit=True)
+            git.assert_not_called()
+        self.assertTrue(same["unchanged"])
+        self.assertEqual(same["changed_paths"], [])
+        self.assertEqual(same["progress"], saved["progress"])
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            self.engine.save_checkpoint(**args, expected_revision=1)
+        self.assertEqual(path.read_bytes(), before)
+        path.write_bytes(yaml.safe_dump(saved["progress"] | {"schema_version": "0.5"}).encode())
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            self.engine.save_checkpoint(**args, expected_revision=2)
+
+    def test_editing_unsupported_state_preserves_all_documents(self):
+        self.initialize()
+        args = dict(domain="geometry", concept="angles", capability="explanation")
+        claim = dict(**args, state="provisional", confidence="low", basis_summary="Example")
+        self.engine.reconcile_knowledge(**claim, expected_revision=0)
+        for target, operation in (
+            ("topics/geometry/goal.yaml", lambda: self.engine.revise_goal("geometry", expected_revision=1, title="New")),
+            ("topics/geometry/plan.yaml", lambda: self.engine.revise_plan("geometry", expected_revision=1,
+                expected_progress_revision=1, suggested_sequence=["similarity", "angles"])),
+            ("topics/geometry/progress.yaml", lambda: self.engine.append_subtopic("geometry", "arcs", "Arcs", "Draw")),
+            ("learner/knowledge/geometry.yaml", lambda: self.engine.reconcile_knowledge(**claim, expected_revision=1)),
+            ("learner/knowledge/geometry.yaml", lambda: self.engine.remove_knowledge_claim(**args, expected_revision=1)),
+        ):
+            with self.subTest(target=target):
+                path = self.root / target
+                original = path.read_bytes()
+                path.write_bytes(yaml.safe_dump(yaml.safe_load(original) | {"schema_version": "0.5"}).encode())
+                before = {p: p.read_bytes() for p in self.root.rglob("*.yaml")}
+                with self.assertRaisesRegex(ValueError, "unsupported"):
+                    operation()
+                self.assertEqual({p: p.read_bytes() for p in self.root.rglob("*.yaml")}, before)
+                path.write_bytes(original)
+
+    def test_two_consumers_cannot_blindly_replace_an_existing_knowledge_file(self):
+        self.initialize()
+        args = dict(domain="geometry", concept="angles", capability="explanation", state="provisional",
+                    confidence="low", basis_summary="One diagram")
+        self.engine.reconcile_knowledge(**args, expected_revision=0)
+        other = LocalLearningOS(self.root)
+        old = other.list_learning_state()["knowledge_revisions"]["geometry"]
+        self.engine.reconcile_knowledge(**(args | {"confidence": "medium"}), expected_revision=old)
+        with self.assertRaisesRegex(ValueError, "expected_revision"):
+            other.reconcile_knowledge(**args)
+        with self.assertRaisesRegex(ValueError, "Stale knowledge revision"):
+            other.reconcile_knowledge(**args, expected_revision=old)
+        latest = other.get_learning_context("geometry")["knowledge"]["geometry"]
+        other.reconcile_knowledge(**(args | {"concept": "similarity"}), expected_revision=latest["revision"])
+        claims = self.engine.get_learning_context("geometry")["knowledge"]["geometry"]["concepts"]
+        self.assertEqual(claims["angles"]["capabilities"]["explanation"]["confidence"], "medium")
+        self.assertIn("similarity", claims)
+
+    def test_revise_route_preserves_earlier_learning_and_rejects_stale_edits(self):
+        self.initialize()
+        source = self.engine.record_evidence("geometry", "triangles", summary="Compared angles")["evidence_id"]
+        self.engine.reconcile_knowledge("geometry", "angles", "explanation", state="provisional",
+                                        confidence="low", basis_summary="One drawing")
+        before = self.engine.get_learning_context("geometry")
+        self.engine.revise_goal("geometry", expected_revision=1, title="Euclidean geometry", purpose="Explain similarity")
+        after = self.engine.get_learning_context("geometry")
+        for key in ("topic_plan", "topic_progress", "subtopic_plan", "knowledge", "recent_evidence"):
+            self.assertEqual(after[key], before[key])
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            self.engine.revise_goal("geometry", expected_revision=1, title="Outdated title")
+        route = dict(topic="geometry", expected_revision=1, expected_progress_revision=1,
+                     add_milestones=[dict(id="scale", title="Compare two scales", completion_basis={"task": "draw"})],
+                     drop_milestones=["angles"], suggested_sequence=["scale", "similarity"])
+        with self.assertRaisesRegex(ValueError, "Stale parent"):
+            self.engine.revise_plan(**route, expected_parent_revision=1)
+        revised = self.engine.revise_plan(**route, expected_parent_revision=2)
+        self.assertEqual(revised["progress"]["milestones"]["angles"]["status"], "dropped")
+        self.assertEqual(revised["plan"]["plan"]["milestones"][0]["id"], "angles")
+        self.assertEqual(revised["plan"]["plan"]["based_on"]["goal_revision"], 2)
+        self.assertEqual(revised["plan"]["plan"]["suggested_sequence"], ["scale", "similarity"])
+        self.assertEqual(revised["progress"]["plan_revision"], 2)
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            self.engine.revise_plan(**route)
+        self.engine.append_subtopic("geometry", "scale", "Scale", "Check a second drawing")
+        with self.assertRaisesRegex(ValueError, "Stale progress"):
+            self.engine.revise_plan("geometry", expected_revision=2, expected_progress_revision=2,
+                                    suggested_sequence=["similarity", "scale"])
+        original = self.engine.get_learning_context("geometry", "triangles")
+        self.assertEqual(original["subtopic_plan"], before["subtopic_plan"])
+        self.assertEqual(original["recent_evidence"][0]["id"], source)
+        self.assertEqual(original["knowledge"], before["knowledge"])
+        self.assertTrue(self.engine.validate_instance_local()["ok"])
+
+    def test_primary_unit_survives_detour_without_moving_any_checkpoint(self):
+        self.initialize()
+        for unit in ("circles", "arcs"):
+            self.engine.append_subtopic("geometry", unit, unit.title(), "Compare measurements")
+        for unit in ("triangles", "circles"):
+            self.engine.save_checkpoint("geometry", unit, expected_revision=1, return_point=unit)
+        rev = self.engine.list_learning_state()["topics"][0]["progress_revision"]
+        self.engine.set_primary_subtopic("geometry", "circles", expected_revision=rev)
+        self.engine.save_checkpoint("geometry", "arcs", expected_revision=1, return_point="arcs")
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            self.engine.set_primary_subtopic("geometry", "triangles", expected_revision=rev)
+        fresh = LocalLearningOS(self.root)
+        context = fresh.get_learning_context("geometry")
+        self.assertEqual(context["primary_resume"]["return_point"]["focus"], "circles")
+        self.assertEqual(context["resume_hint"]["basis"], "checkpoint")
+        self.assertEqual(context["resume_hint"]["focus"], "circles")
+        entries = fresh.list_learning_state()["topics"][0]["subtopics"]
+        self.assertEqual({row["focus"] for row in entries}, {"triangles", "circles", "arcs"})
+        self.assertTrue(all(row["progress_revision"] == 2 for row in entries))
+
+    def test_route_edits_preserve_live_milestones_and_skip_dropped_or_completed_work(self):
+        self.initialize()
+        route = dict(topic="geometry", subtopic="triangles", expected_revision=1, expected_progress_revision=1)
+        for change in (dict(drop_milestones=["angles"]), dict(suggested_sequence=["angles"]),
+                       dict(add_milestones=[dict(id="angles", title="Duplicate")])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.engine.revise_plan(**route, **change)
+        self.engine.revise_plan(**route, drop_milestones=["similarity"],
+                                add_milestones=[dict(id="scale", title="Draw at half scale",
+                                                     exit_criteria=["Explain the ratio"])])
+        # A finished current item need not be studied again on a fresh read.
+        progress = self.root / PROGRESS
+        doc = yaml.safe_load(progress.read_bytes())
+        doc["milestones"]["angles"]["status"] = "completed"
+        progress.write_bytes(yaml.safe_dump(doc).encode())
+        hint = self.engine.get_learning_context("geometry")["resume_hint"]
+        self.assertEqual(hint["basis"], "suggested_sequence")
+        self.assertEqual(hint["milestone"], "scale")
+        self.assertEqual(hint["exit_criteria"], ["Explain the ratio"])
+        self.assertEqual(self.engine.get_learning_context("geometry")["knowledge"], {})
+
+    def test_partial_save_is_detectable_and_caught_replan_failure_restores_exact_bytes(self):
+        def interrupt(path, text, *, create):
+            if path.name == "progress.yaml":
+                raise InterruptedError("Synthetic interruption")
+            _atomic_write(path, text, create=create)
+
+        self.initialize()
+        before = {path: path.read_bytes() for path in self.root.rglob("*.yaml")}
+        with patch("scripts.local_learning_os._atomic_write", side_effect=interrupt):
+            with self.assertRaises(InterruptedError):
+                self.engine.revise_plan("geometry", expected_revision=1, expected_progress_revision=1,
+                                        suggested_sequence=["similarity", "angles"])
+        self.assertEqual(before, {path: path.read_bytes() for path in self.root.rglob("*.yaml")})
+        self.assertEqual(self.engine.inspect_setup("geometry", "triangles")["status"], "complete")
+        with patch("scripts.local_learning_os._atomic_write", side_effect=interrupt):
+            with self.assertRaises(InterruptedError):
+                self.engine.append_subtopic("geometry", "arcs", "Arcs", "Measure angles")
+        self.assertFalse(any((self.root / "topics/geometry/subtopics/arcs").glob("*.yaml")))
+        self.assertEqual(self.engine.inspect_setup("geometry", "arcs")["status"], "absent")
+        self.assertEqual(self.engine.list_learning_state()["incomplete_setups"], [])
+        # A process exit between publications cannot run the in-process rollback.
+        def crash(path, text, *, create):
+            if path.name == "progress.yaml":
+                raise SystemExit
+            _atomic_write(path, text, create=create)
+
+        with patch("scripts.local_learning_os._atomic_write", side_effect=crash), self.assertRaises(SystemExit):
+            self.engine.init_topic("shapes", "Shapes", "Compare diagrams", subtopic="arcs")
+        reopened = LocalLearningOS(self.root)
+        status = reopened.inspect_setup("shapes", "arcs")
+        self.assertEqual(status["status"], "incomplete")
+        self.assertIn("topics/shapes/goal.yaml", status["missing"])
+        self.assertIn("topics/shapes/plan.yaml", status["present"])
+        self.assertIn("shapes", {row["topic"] for row in reopened.list_learning_state()["incomplete_setups"]})
+        partial = self.root / "topics/shapes/plan.yaml"
+        contents = partial.read_bytes()
+        with self.assertRaises(FileExistsError):
+            reopened.init_topic("shapes", "Other", "Do not overwrite")
+        self.assertEqual(partial.read_bytes(), contents)
+        partial.write_text("invalid", encoding="utf-8")
+        self.assertEqual(reopened.inspect_setup("shapes")["status"], "needs_review")
+
+    def test_changed_file_during_rollback_is_preserved_and_mixed_plan_blocks_checkpoint(self):
+        self.initialize()
+        plan = self.root / "topics/geometry/subtopics/triangles/plan.yaml"
+        foreign = yaml.safe_load(plan.read_bytes())
+        foreign.update(revision=3)
+        other_bytes = yaml.safe_dump(foreign).encode()
+
+        def change_before_failure(path, text, *, create):
+            if path.name == "progress.yaml":
+                plan.write_bytes(other_bytes)
+                raise InterruptedError("Synthetic interruption")
+            _atomic_write(path, text, create=create)
+
+        with patch("scripts.local_learning_os._atomic_write", side_effect=change_before_failure):
+            with self.assertRaisesRegex(ValueError, "Partial save"):
+                self.engine.revise_plan("geometry", subtopic="triangles", expected_revision=1,
+                                        expected_progress_revision=1, suggested_sequence=["similarity", "angles"])
+        self.assertEqual(plan.read_bytes(), other_bytes)
+        self.assertEqual(self.engine.inspect_setup("geometry", "triangles")["status"], "needs_review")
+        self.assertNotIn("resume_hint", self.engine.get_learning_context("geometry"))
+        with self.assertRaisesRegex(ValueError, "linked plan"):
+            self.engine.save_checkpoint("geometry", "triangles", expected_revision=1, return_point="Review")
+        self.assertFalse(self.engine.validate_instance_local()["ok"])
+
+    def test_interrupted_unit_and_topic_replans_agree_across_all_resume_views(self):
+        self.initialize()
+        self.engine.append_subtopic("geometry", "circles", "Circles", "Draw")
+        self.engine.save_checkpoint("geometry", "triangles", expected_revision=1, return_point="Match angles")
+        self.assertIn("primary_resume", self.engine.get_learning_context("geometry"))
+        for base in ("topics/geometry/subtopics/triangles", "topics/geometry"):
+            with self.subTest(base=base):
+                path = self.root / base / "plan.yaml"
+                old = path.read_bytes()
+                path.write_bytes(yaml.safe_dump(yaml.safe_load(old) | {"revision": 2}).encode())
+                fresh = LocalLearningOS(self.root)
+                self.assertEqual(fresh.inspect_setup("geometry", "triangles")["status"], "needs_review")
+                issue, = fresh.list_learning_state()["incomplete_setups"]
+                self.assertEqual(issue["status"], "needs_review")
+                for unit in (None, "triangles"):
+                    context = fresh.get_learning_context("geometry", unit)
+                    self.assertIn(base, context["setup_issue"])
+                    self.assertNotIn("primary_resume", context)
+                    self.assertNotIn("resume_hint", context)
+                    if unit:
+                        self.assertEqual(context["subtopic_progress"]["resume"]["return_point"]["focus"], "Match angles")
+                self.assertFalse(fresh.validate_instance_local()["ok"])
+                path.write_bytes(old)
+        self.assertEqual(self.engine.list_learning_state()["incomplete_setups"], [])
+
+    def test_scalar_current_milestone_keeps_the_whole_id_on_resume(self):
+        self.initialize()
+        path = self.root / PROGRESS
+        state = yaml.safe_load(path.read_bytes())
+        for position in ("similarity", ["similarity"]):
+            with self.subTest(position=position):
+                state["current"]["milestone"] = position
+                stored = yaml.safe_dump(state).encode()
+                path.write_bytes(stored)
+                fresh = LocalLearningOS(self.root)
+                self.assertTrue(fresh.validate_instance_local()["ok"])
+                hint = fresh.get_learning_context("geometry")["resume_hint"]
+                self.assertEqual((hint["basis"], hint["milestone"]), ("current_milestone", "similarity"))
+                unit = fresh.list_learning_state()["topics"][0]["subtopics"][0]
+                self.assertEqual(unit["current_milestone"], ["similarity"])
+                self.assertEqual(path.read_bytes(), stored)
+
+    def test_dropped_milestone_does_not_become_a_current_or_suggested_checkpoint(self):
+        self.initialize()
+        self.engine.append_subtopic("geometry", "circles", "Circles", "Draw")
+        self.engine.revise_plan("geometry", subtopic="triangles", expected_revision=1, expected_progress_revision=1,
+                                drop_milestones=["similarity"])
+        path = self.root / PROGRESS
+        before = path.read_bytes()
+        args = dict(topic="geometry", subtopic="triangles", expected_revision=2, return_point="Review")
+        for override in ({"current_milestone": "similarity"}, {"milestone_updates": {"angles": "dropped"}},
+                         {"return_point": {"milestone": "similarity", "focus": "Review"}},
+                         {"milestone_updates": {"similarity": "planned"}, "current_milestone": "similarity"}):
+            with self.subTest(override=override), self.assertRaisesRegex(ValueError, "dropped"):
+                self.engine.save_checkpoint(**(args | override))
+            self.assertEqual(path.read_bytes(), before)
+        historical = yaml.safe_load(before)
+        historical["resume"]["return_point"] = {"milestone": "similarity", "focus": "Prior focus"}
+        path.write_bytes(yaml.safe_dump(historical).encode())
+        fresh = LocalLearningOS(self.root)
+        overview = fresh.get_learning_context("geometry")
+        self.assertNotIn("primary_resume", overview)
+        self.assertNotIn("resume_hint", overview)
+        self.assertIn("dropped", overview["setup_issue"])
+        self.assertEqual(fresh.get_learning_context("geometry", "triangles")["subtopic_progress"], historical)
+        self.assertEqual(fresh.list_learning_state()["incomplete_setups"][0]["status"], "needs_review")
+        self.assertIn("reference.dropped_checkpoint", {f["code"] for f in fresh.validate_instance_local()["errors"]})
+        fresh.save_checkpoint(**args, current_milestone="angles")
+        self.assertTrue(fresh.validate_instance_local()["ok"])
 
     def test_existing_split_instance_preserves_progress_fields(self):
         self.initialize()
@@ -179,7 +477,7 @@ class LocalLearningOSTest(unittest.TestCase):
         path = self.root / initial["changed_paths"][0]
         path.write_text(yaml.safe_dump(knowledge), encoding="utf-8", newline="\n")
         updated = self.engine.reconcile_knowledge("geometry", "angles", "explanation", **claim,
-                                                   support_evidence_refs=[evidence, evidence])
+                                                   expected_revision=1, support_evidence_refs=[evidence, evidence])
         self.assertEqual(updated["knowledge"]["concepts"]["angles"]["capabilities"]["explanation"]["evidence_refs"],
                          {"support": [evidence], "challenge": []})
 
@@ -196,7 +494,8 @@ class LocalLearningOSTest(unittest.TestCase):
         self.assertEqual(context["topic_plan"], before["topic_plan"])
         self.assertEqual(context["topic_progress"]["plan_revision"], 1)
         self.assertEqual(context["topic_progress"]["revision"], 2)
-        self.assertIn("revision 1", result["message"])
+        self.assertEqual(result["topic_plan_revision"], before["topic_plan"]["revision"])
+        self.assertEqual(result["checkpoint_target"], {"topic": "geometry", "subtopic": "circles"})
         self.assertEqual(context["suggested_by_topic_milestones"], {"triangles": ["angles", "similarity"], "circles": []})
         self.assertEqual(context["topic_progress"]["active_subtopics"], ["triangles", "circles"])
         self.assertTrue(self.engine.validate_instance_local()["ok"])
@@ -217,7 +516,8 @@ class LocalLearningOSTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "completion_basis"):
             self.engine.append_subtopic(*args, milestones=[dict(id="a", title="A", completion_basis="Show work")])
         self.assertEqual(self.engine.get_learning_context("geometry"), before)
-        self.engine.append_subtopic(*args)
+        added = self.engine.append_subtopic(*args)
+        self.assertEqual(added["topic_plan_revision"], 3)
         with self.assertRaisesRegex(ValueError, "Subtopic already exists"):
             self.engine.append_subtopic(*args)
         context = self.engine.get_learning_context("geometry", "circles")
@@ -324,6 +624,9 @@ class LocalLearningOSTest(unittest.TestCase):
         self.engine.reconcile_knowledge(**claim, state="conflicted",
                                         support_evidence_refs=[support], challenge_evidence_refs=[challenge])
         trace = self.engine.get_learning_context("trace")
+        self.assertEqual(trace["knowledge_cues"], self.engine.list_learning_state()["knowledge"])
+        self.assertTrue(trace["knowledge_cues"][0]["needs_attention"])
+        self.assertEqual(trace["knowledge_cues"][0]["support_trace"], "classified_support")
         self.assertNotIn(support, [item["id"] for item in trace["recent_evidence"]])
         self.assertNotIn(challenge, [item["id"] for item in trace["recent_evidence"]])
         with patch.object(self.engine, "_read", wraps=self.engine._read) as reads:
@@ -333,32 +636,376 @@ class LocalLearningOSTest(unittest.TestCase):
             self.assertEqual([call.args[0] for call in reads.call_args_list],
                              [f"evidence/{support}.yaml", f"evidence/{challenge}.yaml"])
             reads.reset_mock()
-            self.engine.get_learning_context("trace", recent_evidence_limit=0)
+            skipped = self.engine.get_learning_context("trace", recent_evidence_limit=0)
             self.assertFalse(any(call.args[0].startswith("evidence/") for call in reads.call_args_list))
+            self.assertEqual(skipped["knowledge_cues"][0]["support_trace"], "not_checked")
+            self.assertTrue(skipped["knowledge_cues"][0]["needs_attention"])
+            self.assertEqual(skipped["knowledge"], trace["knowledge"])
         interpretation = self.engine.read_evidence(copied)["evidence"]["interpretation"]
         self.assertEqual(interpretation, dict(direction="deferred", diagnosticity="low", novelty="low", confidence="low"))
         with self.assertRaisesRegex(ValueError, "direction 'deferred' cannot populate support"):
-            self.engine.reconcile_knowledge(**claim, state="supported", support_evidence_refs=[copied])
+            self.engine.reconcile_knowledge(**claim, state="supported", expected_revision=1, support_evidence_refs=[copied])
         self.assertTrue(self.engine.list_learning_state()["knowledge"][0]["needs_attention"])
-        self.engine.reconcile_knowledge(**claim, state="supported", challenge_evidence_refs=[])
+        self.engine.reconcile_knowledge(**claim, state="supported", expected_revision=1)
+        challenged = self.engine.get_learning_context("trace")["knowledge_cues"]
+        self.assertEqual(challenged, self.engine.list_learning_state()["knowledge"])
+        self.assertTrue(challenged[0]["needs_attention"])
+        self.engine.reconcile_knowledge(**claim, state="supported", expected_revision=2, challenge_evidence_refs=[])
         positive = self.engine.list_learning_state()["knowledge"][0]
         self.assertFalse(positive["needs_attention"])
         self.assertEqual(positive["support_trace"], "classified_support")
+        self.assertEqual(self.engine.get_learning_context("compute", "tokens")["knowledge_cues"], [positive])
         (self.root / "evidence" / f"{support}.yaml").unlink()
         self.assertEqual(self.engine.read_evidence(support), dict(evidence_id=support, found=False, evidence=None))
         partial = self.engine.list_learning_state()["knowledge"][0]
         self.assertTrue(partial["needs_attention"])
         self.assertEqual(partial["support_trace"], "missing_reference")
+        self.assertEqual(self.engine.get_learning_context("trace")["knowledge_cues"], [partial])
         weak = self.engine.record_evidence(
             "trace", "tokens", **target, summary="Followed the worked trace", direction="support",
             confidence="low",
         )["evidence_id"]
-        for citations, status in (([weak], "weak_or_unclassified"), ([], "uncited")):
-            self.engine.reconcile_knowledge(**claim, state="supported", support_evidence_refs=citations)
+        for revision, (citations, status) in enumerate((([weak], "weak_or_unclassified"), ([], "uncited")), 3):
+            self.engine.reconcile_knowledge(**claim, state="supported", expected_revision=revision,
+                                            support_evidence_refs=citations)
             summary = self.engine.list_learning_state()["knowledge"][0]
             self.assertEqual(summary["state"], "supported")
             self.assertTrue(summary["needs_attention"])
             self.assertEqual(summary["support_trace"], status)
+            self.assertEqual(self.engine.get_learning_context("trace")["knowledge_cues"], [summary])
+        uncited = self.engine.get_learning_context("trace", recent_evidence_limit=0)
+        self.assertEqual(uncited["knowledge_cues"][0]["support_trace"], "uncited")
+
+    def test_curriculum_links_are_checked_before_save_and_can_be_repaired(self):
+        ref = dict(type="curriculum_node", domain="modern-language-models", id="training.pretraining")
+        created = self.engine.init_topic("models", "Models", "Compare two prompts", subtopic="tokens",
+                                         milestones=[dict(id="compare", title="Compare", curriculum_refs=[ref])])
+        self.assertEqual(created["curriculum_check"], "resolved")
+        self.assertTrue(self.engine.validate_instance_local()["ok"])
+        path = self.root / "topics/models/subtopics/tokens/plan.yaml"
+        plan = yaml.safe_load(path.read_text(encoding="utf-8"))
+        plan["plan"]["milestones"][0]["curriculum_refs"][0]["id"] = "missing"
+        path.write_text(yaml.safe_dump(plan), encoding="utf-8")
+        validation = self.engine.validate_instance_local()
+        self.assertFalse(validation["ok"])
+        self.assertEqual(validation["mode"], "local")
+        self.assertEqual(validation["runtime_authority"], "not_checked")
+        self.assertIn("reference.curriculum_node", {issue["code"] for issue in validation["errors"]})
+        context = self.engine.get_learning_context("models")
+        self.assertEqual(context["unresolved_curriculum_refs"][0]["reference_id"], "missing")
+        self.engine.revise_plan("models", subtopic="tokens", expected_revision=1, expected_progress_revision=1,
+                                curriculum_refs={"compare": [ref]})
+        self.assertTrue(self.engine.validate_instance_local()["ok"])
+        context = self.engine.get_learning_context("models")
+        self.assertEqual(context["subtopic_progress"]["plan_revision"], 2)
+        self.assertEqual(context["curriculum_assets"][0]["node_id"], ref["id"])
+
+    def test_bad_links_are_rejected_before_materializing_any_topic_or_unit(self):
+        def route(domain, key):
+            return [dict(id="step", title="Explain", curriculum_refs=[dict(type="curriculum_node", domain=domain, id=key)])]
+
+        for domain in ("missing", "modern-language-models"):
+            with self.subTest(domain=domain), self.assertRaisesRegex(ValueError, "reference.curriculum"):
+                self.engine.init_topic("models", "Models", "Compare", subtopic="tokens",
+                                       milestones=route(domain, "unknown"))
+            self.assertFalse(self.root.exists())
+        self.initialize()
+        with self.assertRaisesRegex(ValueError, "reference.curriculum"):
+            self.engine.append_subtopic("geometry", "arcs", "Arcs", "Compare", milestones=route("math", "missing"))
+        self.assertEqual(self.engine.get_learning_context("geometry")["topic_progress"]["revision"], 1)
+        self.assertFalse((self.root / "topics/geometry/subtopics/arcs").exists())
+
+    def test_effective_curriculum_matches_local_validation_with_aliases_and_extension(self):
+        def put(path, data):
+            path = self.root / path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(yaml.safe_dump(data).encode())
+
+        domain = "modern-language-models"
+        put("curriculum/local/logic/curriculum.yaml", dict(
+            schema_version="0.3", document_type="curriculum", domain={"id": "logic"}, curriculum_version="1.0",
+            nodes={"step": {"title": "One step", "kind": "concept"}}, aliases={"first": "step"},
+        ))
+        extension = dict(schema_version="0.4", document_type="curriculum_extension", domain=domain,
+                         base_version="0.2", extension_revision=1, nodes={"extra": {"kind": "skill", "title": "Compare"}},
+                         aliases={"compare": {"to": "extra"}})
+        put("curriculum/extensions/extra.yaml", extension)
+        links = [dict(type="curriculum_node", domain=d, id=key) for d, key in [(domain, "compare"), ("logic", "first")]]
+        milestones = [dict(id="check", title="Test a premise", curriculum_refs=links)]
+        self.engine.init_topic("task", "Task", "Check a premise", subtopic="test", milestones=milestones)
+        assets = self.engine.get_learning_context("task", include_probe_pointers=True)["curriculum_assets"]
+        self.assertEqual([item["node_id"] for item in assets], ["extra", "step"])
+        self.assertTrue(all(item["curriculum_source"] == "instance" for item in assets))
+        self.assertTrue(self.engine.validate_instance_local()["ok"])
+        put("curriculum/extensions/extra.yaml", extension | {"base_version": "old"})
+        with self.assertRaisesRegex(ValueError, "extension_base_version"):
+            self.engine.append_subtopic("task", "later", "Later", "Revisit", milestones=milestones)
+
+    def test_old_extension_cannot_block_reading_a_checkpoint_or_relax_link_validation(self):
+        domain = "modern-language-models"
+        ref = dict(type="curriculum_node", domain=domain, id="training.pretraining")
+        milestones = [dict(id="task", title="Compare", curriculum_refs=[ref])]
+        self.engine.init_topic("models", "Models", "Compare", subtopic="loss", milestones=milestones)
+        self.engine.save_checkpoint("models", "loss", expected_revision=1, return_point="Compare losses")
+        extension = self.root / "curriculum/extensions/old.yaml"
+        extension.parent.mkdir(parents=True)
+        extension.write_bytes(yaml.safe_dump(dict(schema_version="0.4", document_type="curriculum_extension",
+            domain=domain, base_version="old", extension_revision=1)).encode())
+        for limit in (0, 1):
+            context = LocalLearningOS(self.root).get_learning_context("models", recent_evidence_limit=limit)
+            self.assertEqual(context["resume_hint"]["focus"], "Compare losses")
+            issue, = context["curriculum_issues"]
+            self.assertEqual(issue["code"], "instance.extension_base_version")
+            self.assertEqual(issue["path"], "curriculum/extensions/old.yaml")
+            self.assertEqual(context["subtopic_plan"]["plan"]["milestones"], [milestones[0] | {"exit_criteria": []}])
+        with self.assertRaisesRegex(ValueError, "extension_base_version"):
+            self.engine.append_subtopic("models", "second", "Next", "Try", milestones=milestones)
+        self.assertFalse((self.root / "topics/models/subtopics/second").exists())
+        self.engine.revise_plan("models", subtopic="loss", expected_revision=1, expected_progress_revision=2,
+                                curriculum_refs={"task": []})
+        self.assertNotIn("curriculum_issues", self.engine.get_learning_context("models"))
+        self.assertFalse(self.engine.validate_instance_local()["ok"])
+
+    def test_scoped_reports_survive_removal_of_the_only_curriculum_link(self):
+        target = dict(domain="modern-language-models", concept="loss", capability="explanation")
+        ref = dict(type="curriculum_node", domain=target["domain"], id="training.pretraining")
+        self.engine.init_topic("models", "Models", "Compare", subtopic="loss",
+                               milestones=[dict(id="task", title="Compare", curriculum_refs=[ref])])
+        source = self.engine.record_evidence("models", "loss", **target, summary="Compared predictions",
+            direction="support", diagnosticity="high", confidence="high")["evidence_id"]
+        self.engine.reconcile_knowledge(**target, state="supported", confidence="high", basis_summary="One task",
+                                        support_evidence_refs=[source])
+        report = self.engine.reinterpret_evidence(source, **target, summary="The solution was visible",
+            direction="neutral", diagnosticity="low", confidence="high")
+        self.engine.record_evidence("models", "loss", summary="Later activity")
+        self.engine.revise_plan("models", subtopic="loss", expected_revision=1, expected_progress_revision=1,
+                                curriculum_refs={"task": []})
+        fresh = LocalLearningOS(self.root)
+        for _ in range(2):
+            context = fresh.get_learning_context("models", recent_evidence_limit=1)
+            self.assertEqual(context["knowledge_cues"], fresh.list_learning_state()["knowledge"])
+            cue, = context["knowledge_cues"]
+            self.assertTrue(cue["needs_attention"])
+            self.assertEqual(cue["related_interpretation_ids"], [report["evidence_id"]])
+        fresh.init_topic("other", "Other", "Another task", subtopic="start")
+        self.assertEqual(fresh.get_learning_context("other")["knowledge"], {})
+
+    def test_reinterpretation_links_one_performance_and_reopens_reliance_after_new_information(self):
+        self.initialize()
+        target = dict(domain="geometry", concept="angles", capability="explanation")
+        original = self.engine.record_evidence("geometry", "triangles", **target,
+                                               summary="Explained an angle pair")["evidence_id"]
+        path = self.root / f"evidence/{original}.yaml"
+        before = path.read_bytes()
+        args = dict(**target, summary="Justified both angles before feedback", direction="support",
+                    diagnosticity="medium", confidence="medium")
+        with self.assertRaisesRegex(ValueError, "does not exactly target"):
+            self.engine.reinterpret_evidence(original, **(args | {"concept": "sides"}))
+        review = self.engine.reinterpret_evidence(original, **args)
+        self.assertFalse(review["independent_performance"])
+        self.assertFalse(review["knowledge_updated"])
+        report = review["evidence_id"]
+        self.assertRegex(report, r"^evi_\d{8}T\d{6}_[a-f0-9]{32}$")
+        with patch("scripts.local_learning_os.datetime") as clock:
+            clock.now.return_value = datetime(2099, 1, 1, tzinfo=UTC)
+            retry = LocalLearningOS(self.root).reinterpret_evidence(original, **args)
+        self.assertTrue(retry["unchanged"])
+        self.assertEqual(retry["evidence_id"], report)
+        with self.assertRaisesRegex(ValueError, "original observation"):
+            self.engine.reinterpret_evidence(report, **args)
+        judgment = dict(**target, state="supported", confidence="medium", basis_summary="Comparison explained")
+        with self.assertRaisesRegex(ValueError, "direction"):
+            self.engine.reconcile_knowledge(**judgment, challenge_evidence_refs=[report])
+        self.engine.reconcile_knowledge(**judgment, support_evidence_refs=[report])
+        context = self.engine.get_learning_context("geometry")
+        self.assertFalse(context["knowledge_cues"][0]["needs_attention"])
+        self.assertEqual(self.engine.read_evidence(report)["evidence"]["observation"]["source_evidence_id"], original)
+        corrected = self.engine.reinterpret_evidence(original, **(args | dict(
+            direction="neutral", summary="The learner reported seeing a hint in the diagram.")))
+        for i in range(2):
+            self.engine.record_evidence("geometry", "triangles", summary=f"Another activity {i}")
+        after = LocalLearningOS(self.root).get_learning_context("geometry", recent_evidence_limit=1)
+        self.assertEqual(after["knowledge"], context["knowledge"])
+        cue, = after["knowledge_cues"]
+        self.assertTrue(cue["needs_attention"])
+        self.assertEqual(cue["related_interpretation_ids"], [corrected["evidence_id"]])
+        duplicate = self.engine.reinterpret_evidence(original, **(args | {"summary": "Same drawing, same response"}))
+        with self.assertRaisesRegex(ValueError, "one observation"):
+            self.engine.reconcile_knowledge(**judgment, expected_revision=1,
+                                            support_evidence_refs=[report, duplicate["evidence_id"]])
+        self.engine.remove_knowledge_claim(**target, expected_revision=1)
+        self.assertEqual(self.engine.get_learning_context("geometry")["knowledge_cues"], [])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(self.engine.validate_instance_local()["ok"])
+
+    def test_imported_duplicate_and_orphan_reports_remain_readable_but_are_flagged(self):
+        self.initialize()
+        target = dict(domain="geometry", concept="angles", capability="explanation")
+        quality = dict(direction="support", confidence="high", diagnosticity="medium")
+        original = self.engine.record_evidence("geometry", "triangles", **target, **quality,
+                                               summary="Named angles")["evidence_id"]
+        report = self.engine.reinterpret_evidence(original, **target, **quality, summary="Justified angles")["evidence_id"]
+        claim = dict(**target, state="supported", confidence="medium", basis_summary="One drawing")
+        self.engine.reconcile_knowledge(**claim, support_evidence_refs=[report])
+        knowledge = self.root / "learner/knowledge/geometry.yaml"
+        doc = yaml.safe_load(knowledge.read_bytes())
+        doc["concepts"]["angles"]["capabilities"]["explanation"]["evidence_refs"]["support"].append(original)
+        knowledge.write_bytes(yaml.safe_dump(doc).encode())
+        fresh = LocalLearningOS(self.root)
+        def assert_problem(trace):
+            self.assertIn("reference." + trace, {i["code"] for i in fresh.validate_instance_local()["errors"]})
+            cue, = fresh.get_learning_context("geometry")["knowledge_cues"]
+            self.assertEqual(cue["support_trace"], trace)
+            self.assertTrue(cue["needs_attention"])
+            self.assertEqual(fresh.list_learning_state()["knowledge"], [cue])
+            self.assertTrue(fresh.read_evidence(report)["found"])
+        assert_problem("duplicate_source")
+        fresh.reconcile_knowledge(**claim, support_evidence_refs=[report], expected_revision=1)
+        self.assertTrue(fresh.validate_instance_local()["ok"])
+        original_path = self.root / "evidence" / (original + ".yaml")
+        raw = original_path.read_bytes()
+        original_path.unlink()
+        assert_problem("missing_reference")
+        fresh.remove_knowledge_claim(**target, expected_revision=2)
+        self.assertFalse(fresh.validate_instance_local()["ok"])
+        original_path.write_bytes(raw)
+        self.assertTrue(fresh.validate_instance_local()["ok"])
+
+    def test_exact_legacy_fixture_can_be_replanned_without_normalizing_its_other_files(self):
+        from tests import test_instance_validator as fixture
+
+        core = fixture.make_core(self.root.parent / "core")
+        fixture.make_instance(self.root)
+        spec = fixture.InstanceValidationTests()
+        fixture.write_full_state(self.root, curriculum_refs=spec.valid_refs(f"{fixture.DOMAIN}.foundation"),
+                                 provenance=spec.valid_legacy_provenance(), handoff_ref=spec.handoff_ref_ok())
+        engine = LocalLearningOS(self.root, core_root=core)
+        before = {path: path.read_bytes() for path in self.root.rglob("*.yaml")}
+        self.assertTrue(engine.validate_instance_local()["ok"])
+        topic, unit = "modern-language-models", "language-modeling"
+        engine.set_primary_subtopic(topic, unit, expected_revision=1)
+        engine.revise_plan(topic, expected_revision=1, expected_progress_revision=2,
+                           add_milestones=[{"id": "route", "title": "Route"}])
+        engine.revise_plan(topic, subtopic=unit, expected_revision=1, expected_progress_revision=1,
+                           curriculum_refs={"m1": spec.valid_refs(f"{fixture.DOMAIN}.alias")})
+        fresh = LocalLearningOS(self.root, core_root=core)
+        context = fresh.get_learning_context(topic)
+        self.assertEqual(context["curriculum_assets"][0]["node_id"], f"{fixture.DOMAIN}.foundation")
+        self.assertEqual(context["subtopic_progress"]["milestones"], {})
+        self.assertTrue(fresh.validate_instance_local()["ok"])
+        for path, original in before.items():
+            if path.name not in ("plan.yaml", "progress.yaml"):
+                self.assertEqual(path.read_bytes(), original)
+
+    def test_old_text_observation_is_still_discoverable_and_can_receive_a_linked_interpretation(self):
+        self.initialize()
+        observed = self.engine.record_evidence("geometry", "triangles", summary="Named two sides")["evidence_id"]
+        path = self.root / "evidence" / (observed + ".yaml")
+        doc = yaml.safe_load(path.read_bytes())
+        doc["observation"] = "Named two sides"
+        path.write_bytes(yaml.safe_dump(doc).encode())
+        self.assertEqual(self.engine.list_learning_state()["evidence"]["latest_ids"], [observed])
+        self.assertEqual(self.engine.get_learning_context("geometry")["recent_evidence"][0]["observation"],
+                         "Named two sides")
+        review = self.engine.reinterpret_evidence(observed, domain="geometry", concept="sides",
+            capability="recognition", summary="Identified both without labels",
+            direction="support", confidence="medium", diagnosticity="medium")
+        self.assertEqual(review["source_evidence_id"], observed)
+
+    def test_recent_reads_reuse_only_unchanged_scope_and_order_metadata(self):
+        self.initialize()
+        self.engine.init_topic("other", "Other", "Practice", subtopic="steps")
+        for i in range(12):
+            topic, unit = ("geometry", "triangles") if i % 3 == 0 else ("other", "steps")
+            self.engine.record_evidence(topic, unit, summary=f"Observation {i}")
+        full = self.engine.get_learning_context("geometry", recent_evidence_limit=20)["recent_evidence"]
+        self.assertEqual(len(full), 4)
+        with patch.object(self.engine, "_read", wraps=self.engine._read) as reads:
+            actual = self.engine.get_learning_context("geometry", recent_evidence_limit=1)["recent_evidence"]
+        self.assertEqual(actual, full[:1])
+        self.assertEqual(sum(call.args[0].startswith("evidence/") for call in reads.call_args_list), 1)
+        latest = self.root / "evidence" / (actual[0]["id"] + ".yaml")
+        latest.unlink()
+        item = full[-1]
+        path = self.root / "evidence" / (item["id"] + ".yaml")
+        item["observed_at"] = "2099-01-01T00:00:00+00:00"
+        path.write_bytes(yaml.safe_dump(item).encode())
+        self.assertEqual(self.engine.get_learning_context("geometry", recent_evidence_limit=1)["recent_evidence"], [item])
+        self.assertEqual(self.engine.list_learning_state(), LocalLearningOS(self.root).list_learning_state())
+
+    def test_published_observation_survives_cleanup_failure_and_exact_retry(self):
+        self.initialize()
+        request = dict(name="record_evidence", arguments=dict(topic="geometry", subtopic="triangles",
+                                                             summary="Matched two angles"))
+        def record():
+            result = _call(LocalLearningOS(self.root), request, False)
+            self.assertFalse(result.get("isError"), result)
+            return json.loads(result["content"][0]["text"])
+
+        with patch.object(Path, "unlink", side_effect=PermissionError("Synthetic cleanup failure")):
+            receipt = record()
+            self.assertTrue(receipt["yaml_saved"])
+            self.assertEqual(receipt["cleanup_status"], "incomplete")
+            self.assertEqual(receipt["cleanup_pending"], receipt["changed_paths"])
+            self.assertEqual(record()["evidence_id"], receipt["evidence_id"])
+        saved = self.engine.read_evidence(receipt["evidence_id"])["evidence"]
+        self.assertEqual(saved["observation"]["summary"], "Matched two angles")
+        recovered = record()
+        self.assertEqual(recovered["evidence_id"], receipt["evidence_id"])
+        self.assertTrue(recovered["recovered"])
+        self.assertNotIn("cleanup_pending", recovered)
+        self.assertEqual(self.engine.list_learning_state()["evidence"]["total_count"], 1)
+        self.assertFalse(list((self.root / "evidence").glob("*.tmp-*")))
+        self.assertNotEqual(record()["evidence_id"], receipt["evidence_id"])
+        self.assertTrue(self.engine.validate_instance_local()["ok"])
+
+    def test_cleanup_failure_does_not_mask_a_failed_publication(self):
+        self.initialize()
+        with patch("scripts.local_learning_os.os.link", side_effect=OSError("publish failed")), \
+                patch.object(Path, "unlink", side_effect=PermissionError("cleanup failed")):
+            with self.assertRaisesRegex(OSError, "publish failed"):
+                self.engine.record_evidence("geometry", "triangles", summary="One comparison")
+        self.assertEqual(self.engine.list_learning_state()["evidence"]["total_count"], 0)
+
+    def test_saved_yaml_is_distinct_from_git_outcome(self):
+        self.initialize()
+        outside = subprocess.CompletedProcess([], 128, stdout="", stderr="")
+        with patch("scripts.local_learning_os.subprocess.run", return_value=outside) as git:
+            saved = self.engine.save_checkpoint("geometry", "triangles", expected_revision=1,
+                                                return_point="Compare sides", auto_commit=True)
+            git.assert_called_once()
+        self.assertTrue(saved["yaml_saved"])
+        self.assertEqual(saved["git_status"], "skipped")
+        self.assertNotIn("commit_sha", saved)
+        inside = subprocess.CompletedProcess([], 0, stdout="true", stderr="")
+        failed = subprocess.CalledProcessError(1, ["git"], stderr="Synthetic failure")
+        with patch("scripts.local_learning_os.subprocess.run", side_effect=[inside, inside, failed]):
+            with self.assertRaises(ValueError) as error:
+                self.engine.record_evidence("geometry", "triangles", summary="Compared sides", auto_commit=True)
+        reopened = LocalLearningOS(self.root)
+        evidence_id, = reopened.list_learning_state()["evidence"]["latest_ids"]
+        self.assertIn(f"evidence_id={evidence_id}", str(error.exception))
+        self.assertIn("read-evidence", str(error.exception))
+        self.assertEqual(error.exception.receipt["evidence_id"], evidence_id)
+        self.assertEqual(error.exception.receipt["changed_paths"], [f"evidence/{evidence_id}.yaml"])
+        self.assertTrue(error.exception.receipt["yaml_saved"])
+        self.assertTrue(reopened.read_evidence(evidence_id)["found"])
+        self.assertEqual(reopened.get_learning_context("geometry")["subtopic_progress"], saved["progress"])
+
+    def test_git_readback_failure_leaves_checkpoint_available(self):
+        self.initialize()
+        inside = subprocess.CompletedProcess([], 0, stdout="true", stderr="")
+        failed = subprocess.CalledProcessError(1, ["git"], stderr="Synthetic readback failure")
+        with patch("scripts.local_learning_os.subprocess.run", side_effect=[inside, inside, inside, failed]):
+            with self.assertRaises(ValueError) as error:
+                self.engine.save_checkpoint("geometry", "triangles", expected_revision=1,
+                                            return_point="Compare sides", auto_commit=True)
+        self.assertIn("revision=2", str(error.exception))
+        self.assertIn("yaml_saved=true", str(error.exception))
+        self.assertIn("git_status=unconfirmed", str(error.exception))
+        progress = LocalLearningOS(self.root).get_learning_context("geometry")["subtopic_progress"]
+        self.assertEqual(progress["revision"], 2)
+        self.assertEqual(progress["resume"]["return_point"]["focus"], "Compare sides")
 
     def test_curriculum_ref_resolves_to_core_node_and_opt_in_probe_pointer(self):
         self.engine.init_topic("models", "Models", "Compare two prompts",
@@ -389,6 +1036,11 @@ class LocalLearningOSTest(unittest.TestCase):
             anchor="mlm.tokens-context.trace-and-change.v1", target_capability="conceptual_structure",
         )])
         self.assertEqual(opted_in[1]["probe_pointers"], [])
+        with patch("scripts.local_learning_os._probe_pointers", side_effect=OSError("Unavailable example")):
+            result = self.engine.get_learning_context(*args, include_probe_pointers=True)
+        self.assertEqual(result["curriculum_issues"][0]["code"], "curriculum.probes_unavailable")
+        self.assertEqual(result["curriculum_assets"][0]["node_id"], node)
+        self.assertEqual(result["resume_hint"]["subtopic"], "tokens")
 
     @unittest.skipUnless(shutil.which("git"), "Git is required")
     def test_auto_commit_scopes_real_staging_and_returns_sha(self):
@@ -417,6 +1069,7 @@ class LocalLearningOSTest(unittest.TestCase):
             result = self.engine.save_checkpoint("geometry", "triangles", return_point="Compare sides",
                                                  expected_revision=1, auto_commit=True)
         self.assertEqual(result["commit_sha"], sha)
+        self.assertEqual(result["git_status"], "committed")
         self.assertEqual(commit_calls, [["commit", "--only", "-m", "Save Learning OS checkpoint for geometry/triangles",
                                         "--", PROGRESS]])
         self.assertTrue(LocalLearningOS(self.root).validate_instance_local()["ok"])
@@ -453,7 +1106,10 @@ class LocalLearningOSTest(unittest.TestCase):
             "--support-evidence-refs", json.dumps([evidence_id]))
         self.assertEqual(cli(*instance, "context", "geometry", "--json")["subtopic"], "triangles")
         self.assertEqual(cli(*instance, "list", "--json")["evidence"]["latest_ids"], [evidence_id])
-        self.assertTrue(cli(*instance, "validate", "--json")["ok"])
+        validation = cli(*instance, "validate", "--json")
+        self.assertTrue(validation["ok"])
+        self.assertEqual(validation["mode"], "local")
+        self.assertEqual(validation["runtime_authority"], "not_checked")
         removal = (*instance, "--json", "remove-knowledge-claim", "geometry", "angles", "explanation")
         self.assertEqual(cli(*removal, "--expected-revision", "1")["knowledge"]["concepts"], {})
         self.assertIn("Stale knowledge revision", invoke(*removal, "--expected-revision", "1").stderr)

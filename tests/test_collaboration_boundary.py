@@ -5,6 +5,8 @@ from pathlib import Path
 
 import yaml
 
+from scripts.validate_learning_os import instance_expected_types
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -24,12 +26,13 @@ class CollaborationBoundaryTests(unittest.TestCase):
         self.assertNotIn("config/project.yaml", naming)
         self.assertNotIn("config/project.yaml", runtime_core)
         self.assertIn("config/core.yaml", naming)
-        self.assertIn("sequence_registry", naming)
 
     def test_default_learning_names_are_descriptive_without_number_allocation(self):
         config = yaml.safe_load((ROOT / "config/core.yaml").read_text(encoding="utf-8"))
         routing = config["chat_routing"]
         behavior = routing["conversation_name_behavior"]
+        self.assertEqual(list(instance_expected_types(behavior["sequence_registry"])),
+                         ["conversation_sequence_registry"])
         self.assertFalse(behavior["allocate_sequence_by_default"])
         self.assertEqual(set(routing["suggested_names"]), set(routing["numbered_suggested_names"]))
         for role, plain in routing["suggested_names"].items():
@@ -48,10 +51,14 @@ class CollaborationBoundaryTests(unittest.TestCase):
     def test_core_governance_contract(self):
         config = yaml.safe_load((ROOT / "config/core.yaml").read_text(encoding="utf-8"))
         self.assertEqual(["validate"], config["governance"]["core_mutation"]["required_checks"])
-        self.assertNotIn(
-            "modern-language-models curriculum is deferred",
-            (ROOT / "config/core.yaml").read_text(encoding="utf-8"),
-        )
+
+    def test_language_models_curriculum_is_available(self):
+        config = yaml.safe_load((ROOT / "config/core.yaml").read_text(encoding="utf-8"))
+        domain = "modern-language-models"
+        self.assertIn(domain, config["domains"]["reusable_bases"])
+        curriculum = yaml.safe_load((ROOT / "domains" / domain / "curriculum.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(curriculum["domain"]["id"], domain)
+        self.assertTrue(curriculum["nodes"])
 
     def test_remaining_core_protocols_do_not_own_project_collaboration(self):
         for relative in (

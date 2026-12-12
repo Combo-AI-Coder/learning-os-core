@@ -11,9 +11,9 @@ import sys
 import yaml
 
 if __package__:
-    from .local_learning_os import LocalLearningOS, schema
+    from .local_learning_os import GitSaveError, LocalLearningOS, schema
 else:
-    from local_learning_os import LocalLearningOS, schema
+    from local_learning_os import GitSaveError, LocalLearningOS, schema
 
 
 def _parser():
@@ -33,6 +33,8 @@ def _parser():
         return subparser
 
     command("list", "list_learning_state", "Summarize learning state")
+    inspect = command("inspect-setup", "inspect_setup", "Check for missing or inconsistent setup files", "topic")
+    inspect.add_argument("subtopic", nargs="?", default=None)
     context = command("context", "get_learning_context", "Read learning context", "topic")
     context.add_argument("subtopic", nargs="?", default=None)
     context.add_argument("--recent-evidence-limit", type=int)
@@ -51,6 +53,20 @@ def _parser():
         writer.add_argument("--domain")
         writer.add_argument("--milestones", type=json.loads, metavar="JSON")
 
+    goal = command("revise-goal", "revise_goal", "Correct an existing Topic Goal", "topic")
+    goal.add_argument("--title")
+    goal.add_argument("--purpose")
+    goal.add_argument("--expected-revision", type=int, required=True, help="Current Goal revision")
+    primary = command("set-primary-subtopic", "set_primary_subtopic", "Choose the default unit", "topic", "subtopic")
+    primary.add_argument("--expected-revision", type=int, required=True, help="Current Topic Progress revision")
+    plan = command("revise-plan", "revise_plan", "Adjust milestones or repair curriculum links", "topic")
+    plan.add_argument("--subtopic", help="Edit this unit instead of the Topic Plan")
+    plan.add_argument("--expected-revision", type=int, required=True, help="Current Plan revision")
+    plan.add_argument("--expected-parent-revision", type=int, help="Rebase on this Goal or parent Plan revision")
+    plan.add_argument("--expected-progress-revision", type=int, required=True, help="Matching Progress revision")
+    for option in ("suggested-sequence", "add-milestones", "drop-milestones", "curriculum-refs"):
+        plan.add_argument(f"--{option}", type=json.loads, metavar="JSON")
+
     checkpoint = command("checkpoint", "save_checkpoint", "Save resume and progress fields", "topic", "subtopic")
     checkpoint.add_argument("--expected-revision", type=int, required=True, help="Current subtopic progress revision")
     point = checkpoint.add_mutually_exclusive_group(required=True)
@@ -68,12 +84,18 @@ def _parser():
     for option in ("diagnosticity", "novelty", "confidence"):
         evidence.add_argument(f"--{option}", choices=sorted(schema.CONF))
 
+    review = command("reinterpret-evidence", "reinterpret_evidence", "Reassess one original observation",
+                     "evidence_id", "domain", "concept", "capability", "summary")
+    review.add_argument("--direction", choices=sorted(schema.EDIR - {"deferred"}), required=True)
+    for option in ("diagnosticity", "confidence"):
+        review.add_argument(f"--{option}", choices=sorted(schema.CONF), required=True)
+
     knowledge = command("knowledge", "reconcile_knowledge", "Reconcile a capability claim",
                         "domain", "concept", "capability")
     knowledge.add_argument("--state", choices=sorted(schema.CAP), required=True)
     knowledge.add_argument("--confidence", choices=sorted(schema.CONF), required=True)
     knowledge.add_argument("--basis-summary", required=True)
-    knowledge.add_argument("--expected-revision", type=int, help="Current domain knowledge revision (0 for a new file)")
+    knowledge.add_argument("--expected-revision", type=int, help="Required for existing knowledge. Use 0 or omit for create-only.")
     for side in ("support", "challenge"):
         knowledge.add_argument(f"--{side}-evidence-refs", type=json.loads, metavar="JSON")
     removal = command("remove-knowledge-claim", "remove_knowledge_claim",
@@ -93,13 +115,16 @@ def main(argv=None):
     auto_commit = options.pop("auto_commit", False)
     command = options.pop("command")
     method = options.pop("method")
-    if command in {"init-topic", "append-subtopic", "checkpoint", "evidence", "knowledge", "remove-knowledge-claim"}:
+    if command not in {"list", "context", "read-evidence", "validate", "inspect-setup"}:
         options["auto_commit"] = auto_commit
     try:
         result = getattr(LocalLearningOS(Path(instance)), method)(**options)
         output = (json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2) if output_json
                   else yaml.safe_dump(result, sort_keys=False, allow_unicode=True).rstrip())
         print(output)
+    except GitSaveError as exc:
+        print(json.dumps(exc.receipt) if output_json else f"Learning OS: {exc}", file=sys.stderr)
+        return 1
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, yaml.YAMLError) as exc:
         print(f"Learning OS: {exc}", file=sys.stderr)
         return 1
