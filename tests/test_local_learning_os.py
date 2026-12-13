@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,7 @@ from unittest.mock import patch
 
 import yaml
 
-from scripts.local_learning_os import LocalLearningOS, _atomic_write
+from scripts.local_learning_os import LocalLearningOS, _atomic_write, _WINDOWS_LINK_UNAVAILABLE
 from scripts.learning_os_mcp import _call
 from tests.test_validator import valid_sequence_registry
 from scripts.validate_learning_os import validate_instance
@@ -933,8 +934,65 @@ class LocalLearningOSTest(unittest.TestCase):
         self.assertEqual(self.engine.get_learning_context("geometry", recent_evidence_limit=1)["recent_evidence"], [item])
         self.assertEqual(self.engine.list_learning_state(), LocalLearningOS(self.root).list_learning_state())
 
+    def test_create_without_link_support_never_exposes_an_incomplete_file(self):
+        for code in (1, 5, 17, 50, 1314):
+            path = self.root / f"document-{code}.yaml"
+            error = OSError("hard links unavailable")
+            error.winerror = code
+            with (self.subTest(code=code), patch("scripts.local_learning_os.os.link", side_effect=error),
+                  patch("scripts.local_learning_os.os.rename", wraps=os.rename) as rename):
+                if os.name == "nt":
+                    with patch.object(Path, "unlink", side_effect=PermissionError("no cleanup")):
+                        self.assertTrue(_atomic_write(path, "complete: true\n", create=True))
+                    self.assertEqual(path.read_bytes(), b"complete: true\n")
+                    source, target = rename.call_args.args
+                    self.assertEqual((source.parent, target), (path.parent, path))
+                else:
+                    with self.assertRaises(OSError):
+                        _atomic_write(path, "complete: true\n", create=True)
+                    rename.assert_not_called()
+                    self.assertFalse(path.exists())
+                self.assertFalse(list(path.parent.glob(".los-*")))
+
+    def test_create_cannot_replace_a_file_published_during_link_failure(self):
+        path = self.root / "winner.yaml"
+
+        def competing_writer(temporary, target):
+            self.assertEqual(Path(temporary).read_bytes(), b"second")
+            Path(target).write_bytes(b"first")
+            error = PermissionError("hard links denied")
+            error.winerror = 5
+            raise error
+
+        with patch("scripts.local_learning_os.os.link", side_effect=competing_writer):
+            with self.assertRaises(FileExistsError if os.name == "nt" else PermissionError):
+                _atomic_write(path, "second", create=True)
+        self.assertEqual(path.read_bytes(), b"first")
+        self.assertFalse(list(path.parent.glob(".los-*")))
+
+    def test_unrelated_link_failure_is_not_retried_as_a_rename(self):
+        path = self.root / "failed.yaml"
+        error = OSError("write failure")
+        error.winerror = 112
+        with (patch("scripts.local_learning_os.os.link", side_effect=error),
+              patch("scripts.local_learning_os.os.rename") as rename):
+            with self.assertRaisesRegex(OSError, "write failure"):
+                _atomic_write(path, "second", create=True)
+            rename.assert_not_called()
+        self.assertFalse(path.exists())
+        self.assertFalse(list(path.parent.glob(".los-*")))
+
     def test_published_observation_survives_cleanup_failure_and_exact_retry(self):
         self.initialize()
+        # Only a successful hard link leaves a second name after publication.
+        probe = self.root / "hard-link-fixture"
+        try:
+            os.link(self.root / "config/instance.yaml", probe)
+        except OSError as error:
+            if os.name != "nt" or getattr(error, "winerror", None) not in _WINDOWS_LINK_UNAVAILABLE:
+                raise
+            self.skipTest("This cleanup fixture requires a second hard link to the same file")
+        probe.unlink()
         request = dict(name="record_evidence", arguments=dict(topic="geometry", subtopic="triangles",
                                                              summary="Matched two angles"))
         def record():

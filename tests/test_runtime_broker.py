@@ -1470,12 +1470,22 @@ class RuntimeSessionBrokerTests(unittest.TestCase):
         session = self.open()
         validation_entered = threading.Event()
         release_validation = threading.Event()
+        close_waiting = threading.Event()
         close_done = threading.Event()
         failures = []
+        timeout = runtime_broker.CANDIDATE_VALIDATION_TIMEOUT_SECONDS
+        condition = self.broker._session_condition
+        wait = condition.wait
+
+        def observe_drain():
+            # Signal only when close has actually reached the in-flight holder.
+            close_waiting.set()
+            if not wait(timeout=timeout):
+                raise AssertionError("session drain timed out")
 
         def blocking_validation(*args, **kwargs):
             validation_entered.set()
-            if not release_validation.wait(2):
+            if not release_validation.wait(timeout * 2):
                 raise AssertionError("validation release timed out")
 
         def writer():
@@ -1493,22 +1503,26 @@ class RuntimeSessionBrokerTests(unittest.TestCase):
         def closer():
             try:
                 self.broker.close_session(session)
+                self.assertEqual(WRITE_V2, self.provider.docs[WRITE_PATH])
                 close_done.set()
             except Exception as exc:
                 failures.append(exc)
 
-        with mock.patch.object(
-            self.broker, "_validate_candidate", side_effect=blocking_validation
-        ):
+        with (mock.patch.object(self.broker, "_validate_candidate", side_effect=blocking_validation),
+              mock.patch.object(condition, "wait", side_effect=observe_drain)):
             writer_thread = threading.Thread(target=writer)
             close_thread = threading.Thread(target=closer)
             writer_thread.start()
-            self.assertTrue(validation_entered.wait(1))
-            close_thread.start()
-            self.assertFalse(close_done.wait(0.05))
-            release_validation.set()
-            writer_thread.join(2)
-            close_thread.join(2)
+            try:
+                self.assertTrue(validation_entered.wait(timeout), failures)
+                close_thread.start()
+                self.assertTrue(close_waiting.wait(timeout), failures)
+                self.assertFalse(close_done.is_set())
+            finally:
+                release_validation.set()
+                writer_thread.join(timeout)
+                if close_thread.ident is not None:
+                    close_thread.join(timeout)
 
         self.assertFalse(writer_thread.is_alive())
         self.assertFalse(close_thread.is_alive())

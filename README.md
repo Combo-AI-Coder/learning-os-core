@@ -83,9 +83,11 @@ For trusted blank first-use results (inactive staging, activation, lost-response
 recovery, and isolated-context A/B sample), see the
 [Core #19 synthetic first-use evidence](docs/evaluations/core19-first-use-results.md).
 The reference uses fixed next-token prediction and context milestones.
-The synthetic host selects this lesson for explicit next-token prediction
-goals. Hosts can supply their own `lesson_matches` function for other phrasing
-or languages. Selection happens before a new setup. Recovery reuses the
+The synthetic host recognizes common English and Chinese requests for
+next-token prediction and probability distributions. It checks for explicit
+exclusions in the same clause before selecting the lesson. This is a limited
+text matcher. Hosts can supply their own `lesson_matches` function for
+ambiguous wording or other languages. Selection happens before a new setup. Recovery reuses the
 prepared documents and the original four-field intent. For unrelated subjects
 use the local quickstart to author your own activities. Local setup establishes
 no runtime binding or Main Branch authority.

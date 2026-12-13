@@ -312,6 +312,11 @@ def _probe_pointers(core_root, directory, filename):
     return pointers
 
 
+# Windows: invalid function, access denied, cross-device, unsupported,
+# or missing privilege when attempting to create a hard link.
+_WINDOWS_LINK_UNAVAILABLE = {1, 5, 17, 50, 1314}
+
+
 def _atomic_write(path, text, *, create):
     path.parent.mkdir(parents=True, exist_ok=True)
     prefix = f".los-{path.name}.tmp-" if create else ".los-tmp-"
@@ -323,7 +328,17 @@ def _atomic_write(path, text, *, create):
         with file:
             file.write(text)
         if create:
-            os.link(temporary, path)
+            try:
+                os.link(temporary, path)
+            except OSError as exc:
+                # Some Windows volumes and restricted directories allow normal
+                # file creation but reject hard links. Windows rename within
+                # this directory fails if another writer won the name. POSIX
+                # rename can replace the winner and must never be used here.
+                if os.name != "nt" or getattr(exc, "winerror", None) not in _WINDOWS_LINK_UNAVAILABLE:
+                    raise
+                os.rename(temporary, path)
+                return True
         else:
             os.replace(temporary, path)
     except BaseException:

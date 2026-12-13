@@ -220,6 +220,11 @@ Writes update the Instance YAML directly. Add `--auto-commit` to a CLI write
 or to the server's startup arguments to commit changed files in a Git worktree.
 Each MCP write tool can override that default via `auto_commit`.
 
+When a Windows folder does not support hard links, a new document can
+still be published by renaming the completed temporary file in the same
+directory. If another writer creates the document first, its file is
+preserved. Existing document edits still require their usual revision checks.
+
 ## Recover after an interrupted save
 
 Check `git_status` separately from `yaml_saved`. The values are
