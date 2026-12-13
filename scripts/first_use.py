@@ -253,14 +253,38 @@ class SyntheticFirstUseStore:
         self._write("slot.json", slot)
 
 
+_NEXT_UNIT = r"下\s*(?:一\s*个?|个)\s*(?:词元|单词|字符|字|词|token(?![a-z]))"
+_PREDICTION_GOAL = re.compile(
+    r"\bnext[- ](?:token|word) (?:predictions?|probabilit(?:y|ies)|distributions?)\b"
+    r"|\bpredict(?:ing|s)? (?:(?:the|its) )?next[- ](?:word|token)\b"
+    r"|\b(?:probability(?: distribution)?|probabilities|distributions?|predictions?) "
+    r"(?:of|for|over) (?:the )?next[- ](?:word|token)s?\b"
+    rf"|预测\s*{_NEXT_UNIT}|{_NEXT_UNIT}\s*(?:的\s*)?(?:预测|概率(?:分布)?|分布)"
+)
+_EXCLUSION_BEFORE = re.compile(
+    r"\b(?:skip|avoid|exclude|excluding|except|never|no|without|instead of|rather than)\b"
+    r"|\b(?:not|don['’]t)\b(?! (?:only|just|know|understand|sure|familiar)\b)"
+    r"|不(?:要|想|愿|学|讲|用|是|必|需要|打算|感兴趣|喜欢|涉及)|跳过|无需|排除|而非|别(?:学|讲|教|谈|再|提|预测)"
+)
+_EXCLUSION_AFTER = re.compile(
+    r"^ *(?:(?:(?:is|are) not|isn['’]t|aren['’]t) "
+    r"(?:(?:my|the) (?:goal|focus|priority|topic)|what i want|wanted|needed|required|of interest)\b"
+    r"|(?:is|are) (?:excluded|out of scope)\b"
+    r"|不是(?:我|本次|目标)|不(?:想|要|感兴趣|用|学|讲|在范围内))"
+)
+
+
 def _prediction_goal_matches(intent: FirstUseIntent) -> bool:
-    """Default reference-host selection for explicitly stated next-token learning goals."""
-    goal = intent.goal.casefold()
-    return bool(re.search(
-        r"\bnext[- ]token (?:predict\w*|probabilit\w*|distribution\w*)\b"
-        r"|\bpredict(?:ing|s)? (?:the )?next (?:word|token)\b"
-        r"|预测下一个(?:词元|词|字|token)|下一个(?:词元|词|字|token)预测", goal,
-    ))
+    """Recognize explicit requests for this fixed lesson, leaving other phrasing to the host."""
+    goal = intent.goal.casefold().replace("\u2011", "-").replace("\u2010", "-")
+    # A declined subject in an earlier clause need not rule out a later request.
+    for clause in re.split(r"[,.;!?，。；！？\n]|\bbut\b|而是|但是", goal):
+        clause = " ".join(clause.split())
+        for match in _PREDICTION_GOAL.finditer(clause):
+            if not (_EXCLUSION_BEFORE.search(clause[:match.start()])
+                    or _EXCLUSION_AFTER.match(clause[match.end():])):
+                return True
+    return False
 
 
 def _documents(intent, *, stamp, lineage, lesson_matches=_prediction_goal_matches):
