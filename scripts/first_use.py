@@ -261,16 +261,24 @@ _PREDICTION_GOAL = re.compile(
     r"(?:of|for|over) (?:the )?next[- ](?:word|token)s?\b"
     rf"|预测\s*{_NEXT_UNIT}|{_NEXT_UNIT}\s*(?:的\s*)?(?:预测|概率(?:分布)?|分布)"
 )
+# Bind a refusal to the matched subject. A different noun (for example,
+# "without code" or "skip geometry") ends the exclusion before this lesson.
 _EXCLUSION_BEFORE = re.compile(
-    r"\b(?:skip|avoid|exclude|excluding|except|never|no|without|instead of|rather than)\b"
-    r"|\b(?:not|don['’]t)\b(?! (?:only|just|know|understand|sure|familiar)\b)"
-    r"|不(?:要|想|愿|学|讲|用|是|必|需要|打算|感兴趣|喜欢|涉及)|跳过|无需|排除|而非|别(?:学|讲|教|谈|再|提|预测)"
+    r"(?:\b(?:skip|avoid|exclude|excluding|except|never|no|without|instead of|rather than|not|don['’]t)\b"
+    r"(?: (?:want|need) to (?:know|understand))?"
+    r"(?: (?:want|need|to|a|the|this|of|on|in|how|what|me|us|lesson|topic|interested|conditional"
+    r"|give|cover|include|show|talk|about|(?:teach|explain|study|learn|discuss)(?:ing)?))*"
+    r"(?: (?:language )?models?)?"
+    r"|(?:不(?:要|想要?|愿|用|是|必|需要|打算|感兴趣|喜欢|涉及)?|跳过|无需|排除|而非|别)"
+    r"(?:再|给我|教我?|讲解?|解释|学习?|了解|研究|谈|讨论|提|如何|怎样|关于)*"
+    r"(?:(?:大?语言)?模型(?:如何|怎样))?)[\s:：]*$"
 )
 _EXCLUSION_AFTER = re.compile(
     r"^ *(?:(?:(?:is|are) not|isn['’]t|aren['’]t) "
     r"(?:(?:my|the) (?:goal|focus|priority|topic)|what i want|wanted|needed|required|of interest)\b"
     r"|(?:is|are) (?:excluded|out of scope)\b"
-    r"|不是(?:我|本次|目标)|不(?:想|要|感兴趣|用|学|讲|在范围内))"
+    r"|不是(?:我|本次|目标)|不(?:感兴趣|在范围内)"
+    r"|不(?:(?:想|要|用)?(?:学习?|讲解?|教我|解释)|要|用)了? *$)"
 )
 
 
