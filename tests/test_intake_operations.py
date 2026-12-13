@@ -239,13 +239,13 @@ class IntakeOperationTests(unittest.TestCase):
             root = Path(td)
             shutil.copytree(ROOT / "scripts", root / "scripts")
             (root / "config").mkdir()
-            config = yaml.safe_load((ROOT / "config/core.yaml").read_text())
+            config = yaml.safe_load((ROOT / "config/core.yaml").read_text(encoding="utf-8"))
             config["manifest"]["runtime_session_write_policy_fingerprint"] = "36c21b2c392722cc9489955f92255e151adaaea8f939aa5096939b674a6fb605"
-            (root / "config/core.yaml").write_text(yaml.safe_dump(config))
+            (root / "config/core.yaml").write_text(yaml.safe_dump(config), encoding="utf-8", newline="\n")
             # Reproduce the old operation registry, not merely a corrupt manifest.
             validator = root / "scripts/validate_learning_os.py"
-            text = validator.read_text().replace('    "set_intake_preference":"v1",\n', '').replace('    "reset_intake_preference":"v1",\n', '')
-            validator.write_text(text)
+            text = validator.read_text(encoding="utf-8").replace('    "set_intake_preference":"v1",\n', '').replace('    "reset_intake_preference":"v1",\n', '')
+            validator.write_text(text, encoding="utf-8", newline="\n")
             original = self.provider.materialize
             def materialize(repo, ref):
                 if repo == CORE_ID:

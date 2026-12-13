@@ -68,11 +68,15 @@ class PytestShardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             fixture = Path(directory) / "test_sample.py"
             report = Path(directory) / "report.xml"
+            # Never inherit a parent test tree or its collection hooks.
+            config = fixture.with_name("pytest.ini")
+            config.write_bytes(b"[pytest]\n")
             fixture.write_text(
                 "\n".join(f"def {name}():\n    pass\n" for name in reversed(names)),
                 encoding="utf-8",
             )
             result = self.run_pytest(
+                "-c", str(config), f"--rootdir={directory}", f"--confcutdir={directory}",
                 "--shard-index=2", "--shard-count=4", "-n", "2", "--dist", "worksteal",
                 f"--basetemp={Path(directory) / 'workers'}", f"--junitxml={report}", str(fixture),
             )
