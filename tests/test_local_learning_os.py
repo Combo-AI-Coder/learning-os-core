@@ -941,17 +941,11 @@ class LocalLearningOSTest(unittest.TestCase):
             error.winerror = code
             with (self.subTest(code=code), patch("scripts.local_learning_os.os.link", side_effect=error),
                   patch("scripts.local_learning_os.os.rename", wraps=os.rename) as rename):
-                if os.name == "nt":
-                    with patch.object(Path, "unlink", side_effect=PermissionError("no cleanup")):
-                        self.assertTrue(_atomic_write(path, "complete: true\n", create=True))
-                    self.assertEqual(path.read_bytes(), b"complete: true\n")
-                    source, target = rename.call_args.args
-                    self.assertEqual((source.parent, target), (path.parent, path))
-                else:
-                    with self.assertRaises(OSError):
-                        _atomic_write(path, "complete: true\n", create=True)
-                    rename.assert_not_called()
-                    self.assertFalse(path.exists())
+                with patch.object(Path, "unlink", side_effect=PermissionError("no cleanup")):
+                    self.assertTrue(_atomic_write(path, "complete: true\n", create=True))
+                self.assertEqual(path.read_bytes(), b"complete: true\n")
+                source, target = rename.call_args.args
+                self.assertEqual((source.parent, target), (path.parent, path))
                 self.assertFalse(list(path.parent.glob(".los-*")))
 
     def test_create_cannot_replace_a_file_published_during_link_failure(self):
@@ -965,10 +959,249 @@ class LocalLearningOSTest(unittest.TestCase):
             raise error
 
         with patch("scripts.local_learning_os.os.link", side_effect=competing_writer):
-            with self.assertRaises(FileExistsError if os.name == "nt" else PermissionError):
+            with self.assertRaises(FileExistsError):
                 _atomic_write(path, "second", create=True)
         self.assertEqual(path.read_bytes(), b"first")
         self.assertFalse(list(path.parent.glob(".los-*")))
+
+    def test_non_windows_platform_is_rejected_without_writing(self):
+        existing = self.root / "existing.yaml"
+        existing.parent.mkdir(parents=True, exist_ok=True)
+        existing.write_bytes(b"keep: true\n")
+        target = self.root / "new.yaml"
+        with (patch("scripts.local_learning_os.os.name", "posix"),
+              patch("scripts.local_learning_os.os.link") as link,
+              patch("scripts.local_learning_os.os.rename") as rename):
+            with self.assertRaisesRegex(NotImplementedError, "Windows"):
+                _atomic_write(target, "new: true\n", create=True)
+            with self.assertRaisesRegex(NotImplementedError, "Windows"):
+                _atomic_write(existing, "replace: true\n", create=False)
+            with self.assertRaisesRegex(NotImplementedError, "Windows"):
+                self.engine.record_evidence("geometry", "triangles", summary="Blocked")
+            link.assert_not_called()
+            rename.assert_not_called()
+        self.assertFalse(target.exists())
+        self.assertEqual(existing.read_bytes(), b"keep: true\n")
+        self.assertFalse((self.root / "evidence").exists())
+        self.assertFalse(list(self.root.glob(".los-*")))
+
+    def test_attempt_id_replays_matches_rejects_conflicts_and_separates_attempts(self):
+        self.initialize()
+        self.engine.append_subtopic("geometry", "circles", "Circles", "Compare radii", domain="geometry")
+        unrelated = self.engine.record_evidence("geometry", "triangles", summary="Earlier observation")["evidence_id"]
+        args = dict(topic="geometry", subtopic="triangles", summary="Explained matching angles",
+                    domain="geometry", concept="angles", capability="explanation",
+                    assistance="Used a diagram", direction="support", diagnosticity="medium", confidence="medium")
+        first = self.engine.record_evidence(**args, attempt_id="try-001")
+        self.assertTrue(first["yaml_saved"])
+        self.assertRegex(first["evidence_id"], r"^evi_\d{8}T\d{6}_[a-f0-9]{32}$")
+        path = self.root / f"evidence/{first['evidence_id']}.yaml"
+        before = path.read_bytes()
+
+        reopened = LocalLearningOS(self.root)
+        with (patch("scripts.local_learning_os.datetime") as clock,
+              patch("scripts.local_learning_os.subprocess.run") as git,
+              patch.object(reopened, "_read_evidence", wraps=reopened._read_evidence) as reads):
+            clock.now.return_value = datetime(2099, 1, 1, tzinfo=UTC)
+            replay = reopened.record_evidence(**args, attempt_id="try-001", auto_commit=True)
+            inferred = reopened.record_evidence(**(args | {"domain": None}), attempt_id="try-001", auto_commit=True)
+            git.assert_not_called()
+            self.assertNotIn(unrelated, [call.args[0] for call in reads.call_args_list])
+        for result in (replay, inferred):
+            self.assertTrue(result["unchanged"])
+            self.assertFalse(result["yaml_saved"])
+            self.assertEqual(result["changed_paths"], [])
+            self.assertEqual(result["git_status"], "unchanged")
+            self.assertEqual(result["evidence_id"], first["evidence_id"])
+
+        for override in (
+            {"summary": "Changed summary"},
+            {"subtopic": "circles"},
+            {"direction": "challenge"},
+            {"assistance": None},
+            {"objective": "Different objective"},
+            {"concept": "similarity"},
+            {"diagnosticity": "high"},
+        ):
+            with (self.subTest(override=override),
+                  patch("scripts.local_learning_os.subprocess.run") as git):
+                with self.assertRaisesRegex(ValueError, "Conflicting evidence for attempt_id"):
+                    reopened.record_evidence(**(args | override), attempt_id="try-001", auto_commit=True)
+                git.assert_not_called()
+        self.assertEqual(path.read_bytes(), before)
+
+        second = reopened.record_evidence(**args, attempt_id="try-002")
+        self.assertNotEqual(second["evidence_id"], first["evidence_id"])
+        unnumbered = reopened.record_evidence(**args)
+        self.assertNotIn(unnumbered["evidence_id"], {first["evidence_id"], second["evidence_id"]})
+        self.assertEqual(reopened.list_learning_state()["evidence"]["total_count"], 4)
+
+        for bad in ("", "   ", "../escape", "a/b", r"a\b", "a:b", "a..b", "a" * 129, 123, True):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "attempt_id"):
+                reopened.record_evidence(**args, attempt_id=bad)
+
+        self.assertTrue(reopened.validate_instance_local()["ok"])
+
+    def test_concurrent_same_attempt_id_writes_once(self):
+        self.initialize()
+        ready = Barrier(2, timeout=5)
+        args = dict(topic="geometry", subtopic="triangles", summary="Matched both angles", attempt_id="race-001")
+
+        def submit(_):
+            engine = LocalLearningOS(self.root)
+            ready.wait()
+            return engine.record_evidence(**args)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(submit, range(2)))
+        self.assertEqual(outcomes[0]["evidence_id"], outcomes[1]["evidence_id"])
+        self.assertEqual(sum(bool(item["yaml_saved"]) for item in outcomes), 1)
+        self.assertEqual(sum(bool(item.get("unchanged")) for item in outcomes), 1)
+        self.assertEqual(self.engine.list_learning_state()["evidence"]["total_count"], 1)
+
+    def test_attempt_id_ignores_unnumbered_pending_hard_link(self):
+        self.initialize()
+        probe = self.root / "hard-link-fixture"
+        try:
+            os.link(self.root / "config/instance.yaml", probe)
+        except OSError as error:
+            if getattr(error, "winerror", None) not in _WINDOWS_LINK_UNAVAILABLE:
+                raise
+            self.skipTest("Hard links unavailable on this volume")
+        probe.unlink()
+        args = dict(topic="geometry", subtopic="triangles", summary="Same description")
+        with patch.object(Path, "unlink", side_effect=PermissionError("Synthetic cleanup failure")):
+            unnumbered = self.engine.record_evidence(**args)
+        self.assertEqual(unnumbered["cleanup_status"], "incomplete")
+        numbered = LocalLearningOS(self.root).record_evidence(**args, attempt_id="fresh-attempt")
+        self.assertNotEqual(numbered["evidence_id"], unnumbered["evidence_id"])
+        self.assertEqual(self.engine.list_learning_state()["evidence"]["total_count"], 2)
+
+    def test_numbered_attempt_and_unnumbered_residuals_stay_separate(self):
+        self.initialize()
+        args = dict(topic="geometry", subtopic="triangles", summary="Same description")
+        with (patch("scripts.local_learning_os.os.link", side_effect=AssertionError("must not hard-link")),
+              patch.object(Path, "unlink", side_effect=PermissionError("Synthetic cleanup failure"))):
+            numbered = self.engine.record_evidence(**args, attempt_id="fixed-001")
+        self.assertTrue(numbered["yaml_saved"])
+        self.assertNotIn("cleanup_status", numbered)
+        self.assertFalse(list((self.root / "evidence").glob(".los-*")))
+        unnumbered = LocalLearningOS(self.root).record_evidence(**args)
+        self.assertNotEqual(unnumbered["evidence_id"], numbered["evidence_id"])
+        self.assertEqual(self.engine.list_learning_state()["evidence"]["total_count"], 2)
+
+        # Even if a fixed-prefix temp hard link exists for the numbered record,
+        # unnumbered recovery ignores it and records an independent attempt.
+        evidence_path = self.root / f"evidence/{numbered['evidence_id']}.yaml"
+        fixed_link = self.root / f"evidence/.los-fixed-{numbered['evidence_id']}.yaml.tmp-abc123"
+        try:
+            os.link(evidence_path, fixed_link)
+        except OSError as error:
+            if getattr(error, "winerror", None) not in _WINDOWS_LINK_UNAVAILABLE:
+                raise
+        else:
+            try:
+                second_unnumbered = LocalLearningOS(self.root).record_evidence(**args)
+                self.assertNotIn(second_unnumbered["evidence_id"], {numbered["evidence_id"], unnumbered["evidence_id"]})
+                self.assertTrue(fixed_link.exists())
+                self.assertEqual(self.engine.list_learning_state()["evidence"]["total_count"], 3)
+            finally:
+                fixed_link.unlink(missing_ok=True)
+
+        # Exclusive rename never overwrites a competing file and cleans up its temp file.
+        winner = self.root / "evidence/winner.yaml"
+        winner.write_bytes(b"winner: true\n")
+        with self.assertRaises(FileExistsError):
+            _atomic_write(winner, "second: true\n", create=True, exclusive_rename=True)
+        self.assertEqual(winner.read_bytes(), b"winner: true\n")
+        self.assertFalse(list((self.root / "evidence").glob(".los-fixed-winner*")))
+
+        # Deterministic reinterpretations also publish via exclusive rename without os.link.
+        with patch("scripts.local_learning_os.os.link", side_effect=AssertionError("must not hard-link")):
+            review = self.engine.reinterpret_evidence(
+                numbered["evidence_id"], domain="geometry", concept="angles", capability="explanation",
+                summary="Independent review", direction="neutral", diagnosticity="low", confidence="medium",
+            )
+        self.assertEqual(review["source_evidence_id"], numbered["evidence_id"])
+
+    def test_attempt_id_rejects_ambiguous_duplicates_and_incomplete_target(self):
+        self.initialize()
+        for bad_kwargs in (
+            dict(domain="geometry"),
+            dict(capability="derivation"),
+            dict(capability=None),
+            dict(capability=""),
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs), self.assertRaisesRegex(ValueError, "require a concept"):
+                self.engine.record_evidence("geometry", "triangles", summary="No concept",
+                                            attempt_id="incomplete-001", **bad_kwargs)
+        self.assertFalse((self.root / "evidence").exists())
+
+        # Legacy unnumbered calls keep accepting domain or non-default capability without concept.
+        legacy_a = self.engine.record_evidence("geometry", "triangles", summary="Legacy", domain="geometry")
+        legacy_b = self.engine.record_evidence("geometry", "triangles", summary="Legacy", capability="derivation")
+        self.assertNotEqual(legacy_a["evidence_id"], legacy_b["evidence_id"])
+
+        # Numbered call without concept succeeds with omitted domain and default capability.
+        plain = self.engine.record_evidence("geometry", "triangles", summary="No target", attempt_id="plain-001")
+        replay = self.engine.record_evidence("geometry", "triangles", summary="No target", attempt_id="plain-001")
+        self.assertTrue(replay["unchanged"])
+        self.assertEqual(replay["evidence_id"], plain["evidence_id"])
+
+        # Duplicate files sharing the same attempt_id suffix must fail as ambiguous.
+        first_id = plain["evidence_id"]
+        suffix = first_id.rsplit("_", 1)[1]
+        dup_id = f"evi_20990101T000000_{suffix}"
+        dup_doc = yaml.safe_load((self.root / f"evidence/{first_id}.yaml").read_text(encoding="utf-8"))
+        dup_doc.update(id=dup_id, observed_at="2099-01-01T00:00:00+00:00")
+        (self.root / f"evidence/{dup_id}.yaml").write_text(yaml.safe_dump(dup_doc, sort_keys=False), encoding="utf-8")
+        before = set(p.name for p in (self.root / "evidence").glob("*.yaml"))
+        with self.assertRaisesRegex(ValueError, "Ambiguous evidence for attempt_id"):
+            self.engine.record_evidence("geometry", "triangles", summary="No target", attempt_id="plain-001")
+        dup_doc["observation"]["summary"] = "Different"
+        (self.root / f"evidence/{dup_id}.yaml").write_text(yaml.safe_dump(dup_doc, sort_keys=False), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Ambiguous evidence for attempt_id"):
+            self.engine.record_evidence("geometry", "triangles", summary="No target", attempt_id="plain-001")
+        self.assertEqual(set(p.name for p in (self.root / "evidence").glob("*.yaml")), before)
+
+        # Duplicate files sharing the same reinterpretation suffix must also fail as ambiguous.
+        review_args = dict(domain="geometry", concept="angles", capability="explanation",
+                           summary="Reviewed", direction="neutral", diagnosticity="low", confidence="medium")
+        review_id = self.engine.reinterpret_evidence(legacy_a["evidence_id"], **review_args)["evidence_id"]
+        r_suffix = review_id.rsplit("_", 1)[1]
+        r_dup_id = f"evi_20990101T000001_{r_suffix}"
+        r_dup = yaml.safe_load((self.root / f"evidence/{review_id}.yaml").read_text(encoding="utf-8"))
+        r_dup.update(id=r_dup_id, observed_at="2099-01-01T00:00:01+00:00")
+        (self.root / f"evidence/{r_dup_id}.yaml").write_text(yaml.safe_dump(r_dup, sort_keys=False), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Ambiguous interpretation"):
+            self.engine.reinterpret_evidence(legacy_a["evidence_id"], **review_args)
+
+    def test_attempt_id_lost_git_confirmation_replays_without_catchup_commit(self):
+        self.initialize()
+        request = dict(name="record_evidence", arguments=dict(
+            topic="geometry", subtopic="triangles", summary="Explained angles", attempt_id="lost-001",
+        ))
+        inside = subprocess.CompletedProcess([], 0, stdout="true", stderr="")
+        failed = subprocess.CalledProcessError(1, ["git"], stderr="Synthetic commit failure")
+        with patch("scripts.local_learning_os.subprocess.run", side_effect=[inside, inside, failed]):
+            first = _call(self.engine, request, True)
+        self.assertTrue(first.get("isError"), first)
+        receipt = json.loads(first["content"][0]["text"])
+        self.assertTrue(receipt["yaml_saved"])
+        self.assertEqual(receipt["git_status"], "unconfirmed")
+        self.assertEqual(receipt["changed_paths"], [f"evidence/{receipt['evidence_id']}.yaml"])
+
+        with patch("scripts.local_learning_os.subprocess.run") as git:
+            replayed = _call(LocalLearningOS(self.root), request, True)
+            git.assert_not_called()
+        self.assertFalse(replayed.get("isError"), replayed)
+        data = json.loads(replayed["content"][0]["text"])
+        self.assertTrue(data["unchanged"])
+        self.assertFalse(data["yaml_saved"])
+        self.assertEqual(data["changed_paths"], [])
+        self.assertEqual(data["git_status"], "unchanged")
+        self.assertEqual(data["evidence_id"], receipt["evidence_id"])
+        self.assertEqual(self.engine.list_learning_state()["evidence"]["total_count"], 1)
 
     def test_unrelated_link_failure_is_not_retried_as_a_rename(self):
         path = self.root / "failed.yaml"

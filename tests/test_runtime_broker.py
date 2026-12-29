@@ -3181,16 +3181,19 @@ class RuntimeSessionBrokerTests(unittest.TestCase):
     def test_candidate_output_path_rejects_windows_escape_and_device_forms(self):
         with tempfile.TemporaryDirectory() as tempdir:
             root = Path(tempdir)
-            with mock.patch("scripts.runtime_broker.os.name", "nt"):
-                for path in (
-                    "learner/knowledge/D:outside.yaml",
-                    "learner/knowledge/state.yaml:ads",
-                    "learner/knowledge/CON.yaml",
-                    "learner/knowledge/name. ",
-                ):
-                    with self.subTest(path=path):
-                        with self.assertRaisesRegex(GuardRejected, "unsafe on Windows"):
-                            _candidate_output_path(root, path)
+            for path in (
+                "learner/knowledge/D:outside.yaml",
+                "learner/knowledge/state.yaml:ads",
+                "learner/knowledge/CON.yaml",
+                "learner/knowledge/CON .yaml",
+                "learner/knowledge/CONIN$.yaml",
+                "learner/knowledge/COM\u00b9.yaml",
+                "learner/knowledge/PROGRA~1.yml",
+                "learner/knowledge/name. ",
+            ):
+                with self.subTest(path=path):
+                    with self.assertRaisesRegex(GuardRejected, "unsafe on Windows"):
+                        _candidate_output_path(root, path)
 
     def test_candidate_output_path_remains_under_snapshot_root(self):
         with tempfile.TemporaryDirectory() as tempdir:

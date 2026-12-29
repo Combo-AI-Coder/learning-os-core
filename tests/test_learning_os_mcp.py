@@ -456,6 +456,71 @@ class LearningOSMCPTest(unittest.TestCase):
         self.assertIn("state schema_version '0.5' is unsupported", unsupported)
         self.assertEqual(progress_path.read_bytes(), progress_bytes)
 
+    def test_record_evidence_attempt_id_across_cli_and_mcp_restarts(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        mcp, call, cli = self.interfaces(root)
+        tools = mcp(_request("tools/list", 1))["tools"]
+        record_tool = next(tool for tool in tools if tool["name"] == "record_evidence")
+        record_schema = record_tool["inputSchema"]
+        attempt_schema = record_schema["properties"]["attempt_id"]
+        self.assertEqual(attempt_schema["type"], "string")
+        self.assertEqual(attempt_schema["maxLength"], 128)
+        self.assertIn("pattern", attempt_schema)
+        self.assertEqual(attempt_schema["not"], {"pattern": r"\.\."})
+        self.assertIn("..", attempt_schema["description"])
+        self.assertIn("unchanged", record_tool["description"])
+        self.assertIn("Git", record_tool["description"])
+
+        cli("init-topic", "geometry", "Geometry", "Explain similarity", "--subtopic", "triangles", "--domain", "geometry")
+        cli("append-subtopic", "geometry", "circles", "Circles", "Compare radii", "--domain", "geometry")
+        args = dict(topic="geometry", subtopic="triangles", summary="Explained matching angles",
+                    concept="angles", direction="support", assistance="Used a diagram")
+        first = call("record_evidence", **args, attempt_id="attempt-001")
+        self.assertTrue(first["yaml_saved"])
+        replay_mcp = call("record_evidence", **args, attempt_id="attempt-001", auto_commit=True)
+        replay_cli = cli("evidence", "geometry", "triangles", args["summary"], "--concept", "angles",
+                         "--direction", "support", "--assistance", args["assistance"],
+                         "--attempt-id", "attempt-001", "--auto-commit")
+        for replay in (replay_mcp, replay_cli):
+            self.assertTrue(replay["unchanged"])
+            self.assertEqual(replay["changed_paths"], [])
+            self.assertEqual(replay["git_status"], "unchanged")
+            self.assertEqual(replay["evidence_id"], first["evidence_id"])
+
+        for bad_args in (
+            args | {"attempt_id": "attempt-001", "summary": "Different summary"},
+            args | {"attempt_id": "attempt-001", "subtopic": "circles"},
+            args | {"attempt_id": None},
+            args | {"attempt_id": "../escape"},
+            args | {"attempt_id": "a..b"},
+            {"topic": "geometry", "subtopic": "triangles", "summary": "No concept",
+             "attempt_id": "attempt-no-concept", "domain": "geometry"},
+            {"topic": "geometry", "subtopic": "triangles", "summary": "No concept",
+             "attempt_id": "attempt-no-concept", "capability": "derivation"},
+        ):
+            denied = mcp(_request("tools/call", 1, name="record_evidence", arguments=bad_args))
+            self.assertTrue(denied["isError"], bad_args)
+            if bad_args["attempt_id"] == "attempt-001":
+                self.assertIn("Conflicting evidence for attempt_id", denied["content"][0]["text"])
+            elif bad_args["attempt_id"] == "attempt-no-concept":
+                self.assertIn("require a concept", denied["content"][0]["text"])
+
+        cli_conflict = subprocess.run(
+            [sys.executable, "-X", "utf8", str(SERVER.with_name("los_cli.py")),
+             "--instance", str(root), "--json", "--auto-commit",
+             "evidence", "geometry", "triangles", "Different summary", "--attempt-id", "attempt-001"],
+            capture_output=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(cli_conflict.returncode, 1)
+        self.assertIn("Conflicting evidence for attempt_id", cli_conflict.stderr)
+
+        second = call("record_evidence", **args, attempt_id="attempt-002")
+        self.assertNotEqual(second["evidence_id"], first["evidence_id"])
+        unnumbered = call("record_evidence", **args)
+        self.assertNotIn(unnumbered["evidence_id"], {first["evidence_id"], second["evidence_id"]})
+        self.assertEqual(call("list_learning_state")["evidence"]["total_count"], 3)
+        self.assertTrue(cli("validate")["ok"])
+
     def test_newline_delimited_stdio(self):
         self.exchange(False)
 

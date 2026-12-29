@@ -67,8 +67,8 @@ def check_workflow(document):
     shard_gate = {
         "name": "Require all Windows validation shards to pass",
         "env": {"SHARD_RESULT": "${{ needs.validate-windows-shard.result }}"},
-        "shell": "bash",
-        "run": 'test "$SHARD_RESULT" = "success"',
+        "shell": "pwsh",
+        "run": "if ($env:SHARD_RESULT -cne 'success') { exit 1 }",
     }
     if jobs["validate"]["steps"][4] != shard_gate:
         raise ValueError("Required validate must reject failed, missing, skipped or cancelled shards before candidate validation")

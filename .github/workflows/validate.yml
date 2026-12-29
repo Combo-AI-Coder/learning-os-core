@@ -87,8 +87,8 @@ jobs:
       - name: Require all Windows validation shards to pass
         env:
           SHARD_RESULT: ${{ needs.validate-windows-shard.result }}
-        shell: bash
-        run: test "$SHARD_RESULT" = "success"
+        shell: pwsh
+        run: if ($env:SHARD_RESULT -cne 'success') { exit 1 }
       - name: Install validator dependency
         run: python -m pip install -r requirements-dev.txt
       - name: Validate Core plane snapshot (validate_core)
@@ -216,5 +216,5 @@ jobs:
       - name: Require all Windows validation shards to pass
         env:
           SHARD_RESULT: ${{ needs.validate-windows-shard.result }}
-        shell: bash
-        run: test "$SHARD_RESULT" = "success"
+        shell: pwsh
+        run: if ($env:SHARD_RESULT -cne 'success') { exit 1 }

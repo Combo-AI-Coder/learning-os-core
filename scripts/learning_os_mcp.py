@@ -9,9 +9,9 @@ from pathlib import Path
 import sys
 
 if __package__:
-    from .local_learning_os import GitSaveError, LocalLearningOS, SLUG_PATTERN, schema
+    from .local_learning_os import ATTEMPT_ID_PATTERN, GitSaveError, LocalLearningOS, SLUG_PATTERN, schema
 else:
-    from local_learning_os import GitSaveError, LocalLearningOS, SLUG_PATTERN, schema
+    from local_learning_os import ATTEMPT_ID_PATTERN, GitSaveError, LocalLearningOS, SLUG_PATTERN, schema
 
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -101,12 +101,21 @@ TOOLS = [
                   }},
                   blockers={"type": "array", "items": {"anyOf": [TEXT, OBJECT]}}, auto_commit=BOOL)),
     _tool("record_evidence", "Append an immutable observation. Supply the target and classification when known, "
-          "and record observed assistance.",
+          "and record observed assistance. Supply attempt_id to make retries of the same attempt safe; "
+          "replaying an existing match returns unchanged=true and git_status='unchanged' without writing again "
+          "or retrying Git, even when auto_commit=true. With attempt_id and no concept, omit domain and leave "
+          "capability at its default.",
           _object(("topic", "subtopic", "summary"), topic=SLUG, subtopic=SLUG, summary=TEXT, kind=TEXT,
                   direction={"type": "string", "enum": sorted(schema.EDIR), "default": "deferred"},
                   diagnosticity={**LEVEL, "default": "low"}, novelty={**LEVEL, "default": "low"},
                   confidence={**LEVEL, "default": "low"}, domain=SLUG, concept=TEXT,
-                  capability=TEXT, objective=TEXT, assistance=TEXT, auto_commit=BOOL)),
+                  capability=TEXT, objective=TEXT, assistance=TEXT,
+                  attempt_id={"type": "string", "pattern": ATTEMPT_ID_PATTERN, "maxLength": 128,
+                              "not": {"pattern": r"\.\."},
+                              "description": "Optional caller-generated ID for safe retry of this exact attempt "
+                                             "(ASCII letters, digits, '.', '_', '-'; starts with a letter or digit; "
+                                             "no '..'). Replaying a match does not write or retry Git."},
+                  auto_commit=BOOL)),
     _tool("reinterpret_evidence", "Link a new interpretation to an original observation. Reassess Knowledge separately.",
           _object(("evidence_id", "domain", "concept", "capability", "summary", "direction", "diagnosticity", "confidence"),
                   evidence_id=TEXT, domain=SLUG, concept=TEXT, capability=TEXT, summary=TEXT,
@@ -136,7 +145,7 @@ def _call(engine, params, auto_commit):
             raise ValueError("Tool arguments must be an object")
         properties = TOOL_PROPERTIES[name]
         for key, value in arguments.items():
-            if name in {"init_topic", "append_subtopic"} and key in properties and value is None:
+            if (name in {"init_topic", "append_subtopic"} or key == "attempt_id") and key in properties and value is None:
                 raise ValueError(f"{key} must be a {properties[key]['type']}")
             if properties.get(key, {}).get("type") == "boolean" and type(value) is not bool:
                 raise ValueError(f"{key} must be a boolean")

@@ -2,19 +2,19 @@
 
 Run two existing examples and inspect why their persisted state leads to a
 particular continuation. You need Python 3.12, a Git client on `PATH` accepting
-`--no-lazy-fetch`, a POSIX shell, and network access to obtain the public source
-and its declared dependency.
+`--no-lazy-fetch`, Windows PowerShell, and network access to obtain the public
+source and its declared dependencies.
 The example executions use local synthetic data, with no model calls, accounts,
 credentials, real learner state, or private Instance repository.
 
-The Git provider needs `GIT_NO_LAZY_FETCH` plus filtered fetch/refetch behavior.
-Upstream [Git 2.45 introduced the no-lazy-fetch interface](https://github.com/git/git/blob/v2.45.0/Documentation/RelNotes/2.45.0.txt);
-[Git's manual](https://git-scm.com/docs/git/2.45.0) documents the environment
-variable. This recipe conservatively requires the CLI interface and probes it
-before setup, then tests actual provider materialization before either exporter.
-Git 2.52.0 was used for the original Linux replay. Some older builds have an
-[environment-only backport](https://github.com/git/git/commit/7b70e9efb18c2cc3f219af399bd384c5801ba1d7);
-their version number alone does not establish compatibility with this recipe.
+The Git provider needs `GIT_NO_LAZY_FETCH` plus filtered fetch/refetch behavior
+([Git 2.45 release notes](https://github.com/git/git/blob/v2.45.0/Documentation/RelNotes/2.45.0.txt);
+[Git 2.45 manual](https://git-scm.com/docs/git/2.45.0)). Because some older
+builds have an
+[environment-only backport](https://github.com/git/git/commit/7b70e9efb18c2cc3f219af399bd384c5801ba1d7),
+version numbers alone do not guarantee compatibility; this recipe probes
+`--no-lazy-fetch` and tests actual provider materialization before running
+either exporter.
 
 These are **two separate chapters, not one end-to-end learner journey**:
 
@@ -41,43 +41,57 @@ has its own commit or tree identity; a validation receipt must record that
 identity separately instead of calling this baseline the guide's commit. A Core
 development snapshot is not a deployment pin.
 
-```sh
-set -eu
-if ! git --no-lazy-fetch --version; then
-  printf '%s\n' 'Stop: install a Git client supporting --no-lazy-fetch; do not bypass this check.' >&2
-  exit 1
-fi
-BASE=$(mktemp -d "${TMPDIR:-/tmp}/learning-os-example.XXXXXX")
-export PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1
-unset PYTHONOPTIMIZE
-git -c core.autocrlf=false clone --no-checkout \
-  https://github.com/Combo-AI-Coder/learning-os-core.git "$BASE/core"
-cd "$BASE/core"
-git -c core.autocrlf=false checkout --detach \
-  39ad24e70efb39141b36ffea9771eb74ee9698d7
-test "$(git rev-parse HEAD)" = 39ad24e70efb39141b36ffea9771eb74ee9698d7
-test -z "$(git status --porcelain)"
-python3.12 -m venv "$BASE/venv"
-PY="$BASE/venv/bin/python"
-"$PY" -m pip install -r requirements-dev.txt
-"$PY" --version
-git --version
-"$PY" -m pip show PyYAML
-"$PY" -m unittest -v \
-  tests.test_runtime_adapter.GitCliProviderTests.test_materialize_uses_host_bound_identity_and_strips_git_metadata
-"$PY" scripts/validate_learning_os.py . --core
-"$PY" -m tests.answer_closure_fixture --output "$BASE/answer-closure"
-"$PY" -m tests.git_recovery_fixture --output "$BASE/git-recovery"
-test -z "$(git status --porcelain)"
-printf 'Source: %s\nAnswer closure: %s\nLocal Git: %s\n' \
-  "$BASE/core" "$BASE/answer-closure" "$BASE/git-recovery"
+```powershell
+$ErrorActionPreference = 'Stop'
+git --no-lazy-fetch --version
+if ($LASTEXITCODE -ne 0) {
+  throw 'Stop: install a Git client supporting --no-lazy-fetch; do not bypass this check.'
+}
+$Base = Join-Path ([System.IO.Path]::GetTempPath()) ("learning-os-example-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $Base | Out-Null
+$env:PYTHONUTF8 = '1'
+$env:PYTHONDONTWRITEBYTECODE = '1'
+Remove-Item Env:PYTHONOPTIMIZE -ErrorAction SilentlyContinue
+$Baseline = '39ad24e70efb39141b36ffea9771eb74ee9698d7'
+$Core = Join-Path $Base 'core'
+git -c core.autocrlf=false clone --no-checkout https://github.com/Combo-AI-Coder/learning-os-core.git $Core
+if ($LASTEXITCODE -ne 0) { throw 'clone failed' }
+Push-Location $Core
+try {
+  git -c core.autocrlf=false checkout --detach $Baseline
+  if ($LASTEXITCODE -ne 0) { throw 'checkout failed' }
+  if ((git rev-parse HEAD) -cne $Baseline) { throw 'HEAD mismatch' }
+  if (git status --porcelain) { throw 'dirty checkout' }
+  python -m venv (Join-Path $Base 'venv')
+  if ($LASTEXITCODE -ne 0) { throw 'venv creation failed' }
+  $Py = Join-Path $Base 'venv\Scripts\python.exe'
+  & $Py -m pip install -r requirements-dev.txt
+  if ($LASTEXITCODE -ne 0) { throw 'dependency install failed' }
+  & $Py --version
+  git --version
+  & $Py -m pip show PyYAML
+  & $Py -m unittest -v tests.test_runtime_adapter.GitCliProviderTests.test_materialize_uses_host_bound_identity_and_strips_git_metadata
+  if ($LASTEXITCODE -ne 0) { throw 'provider preflight failed' }
+  & $Py scripts/validate_learning_os.py . --core
+  if ($LASTEXITCODE -ne 0) { throw 'core validation failed' }
+  & $Py -m tests.answer_closure_fixture --output (Join-Path $Base 'answer-closure')
+  if ($LASTEXITCODE -ne 0) { throw 'answer closure export failed' }
+  & $Py -m tests.git_recovery_fixture --output (Join-Path $Base 'git-recovery')
+  if ($LASTEXITCODE -ne 0) { throw 'git recovery export failed' }
+  if (git status --porcelain) { throw 'source checkout modified' }
+  Write-Output "Source: $Core"
+  Write-Output "Answer closure: $(Join-Path $Base 'answer-closure')"
+  Write-Output "Local Git: $(Join-Path $Base 'git-recovery')"
+} finally {
+  Pop-Location
+}
 ```
 
 The dependency range `PyYAML>=6.0,<7` is not a locked environment; retain the
 resolved version with your results. Do not use Python's `-O` option or set
-`PYTHONOPTIMIZE`: the Git example requires assertions. This is a POSIX recipe;
-it does not establish a Windows run. See the [README](../README.md#offline-validation-and-retained-evidence)
-for the separate Windows validation setup.
+`PYTHONOPTIMIZE`: the Git example requires assertions. See the
+[README](../README.md#offline-validation-and-retained-evidence) for local
+validation setup.
 
 Expected top-level results:
 
@@ -119,40 +133,51 @@ Do not silently switch executable sources to obtain the new messages.
 
 ### Review or integration: validate the actual candidate
 
-The recipe above leaves the shell in the older baseline checkout. Its results
-are **not candidate validation**. The [agent contract](../AGENTS.md) requires
-both the Core validator and full suite on the exact candidate under review.
+The recipe above uses the older baseline checkout. Its results are **not
+candidate validation**. The [agent contract](../AGENTS.md) requires the Core
+validator and targeted tests (plus full `tests/test_first_use.py` for first-use
+or transport changes), and CI runs the full sharded suite on the exact
+candidate.
 
-Separately obtain a clean checkout of that reviewed commit. Set `CANDIDATE_DIR`
-to its absolute path, `EXPECTED_CANDIDATE_SHA` and `EXPECTED_CANDIDATE_TREE` to
-the full commit/tree IDs from the reviewed PR or independently verified receipt,
-and `CANDIDATE_PY` to an absolute Python 3.12 executable with that candidate's
-declared dependencies installed. Do not copy the baseline pin or derive the
-expected IDs from whichever checkout happens to be current. Run this block in
-a subshell so the later example-inspection commands keep their baseline context:
+Separately obtain a clean checkout of that reviewed commit. Set
+`CANDIDATE_DIR` to its absolute path, `EXPECTED_CANDIDATE_SHA` and
+`EXPECTED_CANDIDATE_TREE` to the full commit/tree IDs from the reviewed PR or
+independently verified receipt, and `CANDIDATE_PY` to an absolute Python 3.12
+executable with that candidate's declared dependencies installed. Do not copy
+the baseline pin or derive expected IDs from whichever checkout happens to be
+current. Run in PowerShell:
 
-```sh
-(
-  set -eu
-  : "${CANDIDATE_DIR:?Set the separate candidate checkout path}"
-  : "${EXPECTED_CANDIDATE_SHA:?Set the full reviewed candidate commit SHA}"
-  : "${EXPECTED_CANDIDATE_TREE:?Set the full reviewed candidate tree SHA}"
-  : "${CANDIDATE_PY:?Set the absolute candidate Python executable}"
-  cd "$CANDIDATE_DIR"
-  test "$(git rev-parse HEAD)" = "$EXPECTED_CANDIDATE_SHA"
-  test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_CANDIDATE_TREE"
-  test -z "$(git status --porcelain)"
-  export PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1
-  unset PYTHONOPTIMIZE
-  git --no-lazy-fetch --version
-  "$CANDIDATE_PY" --version
-  "$CANDIDATE_PY" -m pip show PyYAML
-  printf 'Candidate commit: %s\nCandidate tree: %s\n' \
-    "$EXPECTED_CANDIDATE_SHA" "$EXPECTED_CANDIDATE_TREE"
-  "$CANDIDATE_PY" scripts/validate_learning_os.py . --core
-  "$CANDIDATE_PY" -m unittest discover -s tests -v
-  test -z "$(git status --porcelain)"
-)
+```powershell
+& {
+  $ErrorActionPreference = 'Stop'
+  foreach ($name in 'CANDIDATE_DIR', 'EXPECTED_CANDIDATE_SHA', 'EXPECTED_CANDIDATE_TREE', 'CANDIDATE_PY') {
+    if (-not (Get-Item "Env:$name" -ErrorAction SilentlyContinue).Value) {
+      throw "Set env var $name before running candidate validation."
+    }
+  }
+  Push-Location $env:CANDIDATE_DIR
+  try {
+    if ((git rev-parse HEAD) -cne $env:EXPECTED_CANDIDATE_SHA) { throw 'Candidate HEAD mismatch' }
+    if ((git rev-parse 'HEAD^{tree}') -cne $env:EXPECTED_CANDIDATE_TREE) { throw 'Candidate tree mismatch' }
+    if (git status --porcelain) { throw 'Candidate checkout is not clean' }
+    $env:PYTHONUTF8 = '1'
+    $env:PYTHONDONTWRITEBYTECODE = '1'
+    Remove-Item Env:PYTHONOPTIMIZE -ErrorAction SilentlyContinue
+    git --no-lazy-fetch --version
+    if ($LASTEXITCODE -ne 0) { throw 'Git --no-lazy-fetch check failed' }
+    & $env:CANDIDATE_PY --version
+    & $env:CANDIDATE_PY -m pip show PyYAML
+    Write-Output "Candidate commit: $env:EXPECTED_CANDIDATE_SHA"
+    Write-Output "Candidate tree: $env:EXPECTED_CANDIDATE_TREE"
+    & $env:CANDIDATE_PY scripts/validate_learning_os.py . --core
+    if ($LASTEXITCODE -ne 0) { throw 'Core validator failed' }
+    & $env:CANDIDATE_PY -m pytest -p no:cacheprovider tests/
+    if ($LASTEXITCODE -ne 0) { throw 'Test suite failed' }
+    if (git status --porcelain) { throw 'Candidate checkout became dirty' }
+  } finally {
+    Pop-Location
+  }
+}
 ```
 
 Retain both check results with those IDs. An unpublished staged candidate needs
@@ -210,7 +235,7 @@ For the original study and its limitations, see
 
 ## 3. Chapter B: local-Git recovery
 
-Open `$BASE/git-recovery/result.json`, `source-identity.json`, and
+Open `$Base\git-recovery\result.json`, `source-identity.json`, and
 `process-records.json`. Each numbered `.stdout`/`.stderr` pair preserves a child
 process's result; its record includes independent Git before/after observations.
 The output also contains `core.git`, `control.git`, `instance.git`, their seed
@@ -219,9 +244,8 @@ local fixtures, not your source checkout or a real deployment.
 To inspect the authoritative final Instance bytes, read the bare repository's
 `refs/heads/main`, for example:
 
-```sh
-git --git-dir "$BASE/git-recovery/instance.git" show \
-  refs/heads/main:learner/knowledge/synthetic.yaml
+```powershell
+git --git-dir (Join-Path $Base 'git-recovery\instance.git') show refs/heads/main:learner/knowledge/synthetic.yaml
 ```
 
 Do not assume a seed checkout mirrors every provider write.

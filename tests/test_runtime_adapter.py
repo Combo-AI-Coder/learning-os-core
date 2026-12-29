@@ -4,6 +4,7 @@ import base64
 import errno
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -471,28 +472,29 @@ core:
 class GitCliProviderTests(unittest.TestCase):
     REPO_ID = 9000000201
 
+    @classmethod
+    def setUpClass(cls):
+        cls.template = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        remote = cls.template / "remote.git"
+        seed = cls.template / "seed"
+        cls._git("init", "--bare", "-q", str(remote))
+        cls._git("--git-dir", str(remote), "config", "uploadpack.allowFilter", "true")
+        cls._git("init", "-q", "-b", "main", str(seed))
+        cls._git("config", "user.name", "Synthetic Runtime Test", cwd=seed)
+        cls._git("config", "user.email", "runtime-test@invalid.local", cwd=seed)
+        (seed / "state.txt").write_text("one\n", encoding="utf-8", newline="\n")
+        cls._git("add", "state.txt", cwd=seed)
+        cls._git("commit", "-q", "-m", "seed", cwd=seed)
+        # Keep origin relative so each copy pushes to its own sibling remote.
+        cls._git("remote", "add", "origin", "../remote.git", cwd=seed)
+        cls._git("push", "-q", "origin", "HEAD:refs/heads/main", cwd=seed)
+        cls.initial_commit = cls._git("rev-parse", "HEAD", cwd=seed)
+        cls.initial_blob = cls._git("rev-parse", "HEAD:state.txt", cwd=seed)
+
     def setUp(self):
-        td = tempfile.TemporaryDirectory()
-        self.addCleanup(td.cleanup)
-        self.root = Path(td.name)
-        self.remote = self.root / "remote.git"
-        self.seed = self.root / "seed"
-        self._git("init", "--bare", "-q", str(self.remote))
-        self._git(
-            "--git-dir", str(self.remote),
-            "config", "uploadpack.allowFilter", "true",
-        )
-        self._git("init", "-q", str(self.seed))
-        self._git("checkout", "-q", "-b", "main", cwd=self.seed)
-        self._git("config", "user.name", "Synthetic Runtime Test", cwd=self.seed)
-        self._git("config", "user.email", "runtime-test@invalid.local", cwd=self.seed)
-        (self.seed / "state.txt").write_text("one\n", encoding="utf-8", newline="\n")
-        self._git("add", "state.txt", cwd=self.seed)
-        self._git("commit", "-q", "-m", "seed", cwd=self.seed)
-        self._git("remote", "add", "origin", str(self.remote), cwd=self.seed)
-        self._git("push", "-q", "origin", "HEAD:refs/heads/main", cwd=self.seed)
-        self.initial_commit = self._git("rev-parse", "HEAD", cwd=self.seed)
-        self.initial_blob = self._git("rev-parse", "HEAD:state.txt", cwd=self.seed)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.remote = shutil.copytree(self.template / "remote.git", self.root / "remote.git")
+        self.seed = shutil.copytree(self.template / "seed", self.root / "seed")
 
     @staticmethod
     def _git(*args, cwd=None, input_text=None):
@@ -530,6 +532,16 @@ class GitCliProviderTests(unittest.TestCase):
         ])
         self.addCleanup(provider.close)
         return provider
+
+    def test_seed_push_updates_only_this_fixture_copy(self):
+        (self.seed / "state.txt").write_text("changed\n", encoding="utf-8", newline="\n")
+        self._git("commit", "-qam", "change copy", cwd=self.seed)
+        self._git("push", "-q", "origin", "HEAD:main", cwd=self.seed)
+        self.assertEqual("changed", self._git("show", "main:state.txt", cwd=self.remote))
+        self.assertEqual("one\n", (self.template / "seed/state.txt").read_text(encoding="utf-8"))
+        self.assertEqual(
+            self.initial_commit, self._git("rev-parse", "main", cwd=self.template / "remote.git")
+        )
 
     def test_ref_resolution_is_independent_of_broken_caller_repository(self):
         provider = self.provider()
@@ -863,7 +875,7 @@ class GitCliProviderTests(unittest.TestCase):
         ):
             self.provider().materialize(self.REPO_ID, "main")
 
-    def test_process_group_cleanup_runs_after_leader_exit(self):
+    def test_process_tree_cleanup_runs_after_leader_exit(self):
         class FinishedProcess:
             pid = 12345
 
@@ -879,17 +891,27 @@ class GitCliProviderTests(unittest.TestCase):
             def kill():
                 raise AssertionError("finished leader must not be killed")
 
-        with mock.patch(
-            "scripts.runtime_adapter.os.name", "posix"
-        ), mock.patch(
-            "scripts.runtime_adapter.os.killpg", create=True
-        ) as killpg, mock.patch(
-            "scripts.runtime_adapter.signal.SIGKILL", 9, create=True
-        ):
+        with mock.patch.object(
+            GitCliProvider, "_windows_descendant_pids", return_value=(200, 300)
+        ) as descendants, mock.patch(
+            "scripts.runtime_adapter.subprocess.run"
+        ) as run:
             GitCliProvider._terminate_process_tree(FinishedProcess())
-        killpg.assert_called_once_with(12345, 9)
+        descendants.assert_called_once_with(12345)
+        self.assertEqual(
+            [
+                mock.call(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                    check=False,
+                )
+                for pid in (12345, 300, 200)
+            ],
+            run.call_args_list,
+        )
 
-    @unittest.skipUnless(os.name == "nt", "Windows process-tree behavior")
     def test_windows_cleanup_kills_child_after_leader_exit(self):
         # A Windows venv launcher inserts an intermediate process. This fixture
         # needs the Python process itself to be the leader and the child.
@@ -1051,11 +1073,10 @@ class GitCliProviderTests(unittest.TestCase):
                 provider.materialize(self.REPO_ID, "main")
 
     def test_fetch_process_isolated_for_tree_termination(self):
-        kwargs = GitCliProvider._fetch_process_kwargs()
-        if os.name == "nt":
-            self.assertIn("creationflags", kwargs)
-        else:
-            self.assertEqual({"start_new_session": True}, kwargs)
+        self.assertEqual(
+            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP},
+            GitCliProvider._fetch_process_kwargs(),
+        )
 
     def test_fetch_object_store_budget_fails_closed(self):
         provider = self.provider()
@@ -1197,16 +1218,8 @@ class GitCliProviderTests(unittest.TestCase):
                     )
 
     def test_explicit_ssh_transport_disables_user_config_and_disk_identities(self):
-        socket = (
-            "C:/run/ssh-agent.sock"
-            if os.name == "nt"
-            else "/run/ssh-agent.sock"
-        )
-        known_hosts = (
-            "C:/run/github_known_hosts"
-            if os.name == "nt"
-            else "/run/github_known_hosts"
-        )
+        socket = "C:/run/ssh-agent.sock"
+        known_hosts = "C:/run/github_known_hosts"
         provider = GitCliProvider([
             GitRepositoryBinding(
                 self.REPO_ID,
@@ -1245,26 +1258,17 @@ class GitCliProviderTests(unittest.TestCase):
             ])
 
     def test_host_path_semantics_reject_windows_root_relative_socket(self):
-        self.assertFalse(
-            GitCliProvider._absolute_host_path(
-                "/agent.sock", windows_host=True
-            )
-        )
-        self.assertTrue(
-            GitCliProvider._absolute_host_path(
-                "C:/agent.sock", windows_host=True
-            )
-        )
-        self.assertTrue(
-            GitCliProvider._absolute_host_path(
-                "//server/share/agent.sock", windows_host=True
-            )
-        )
-        self.assertTrue(
-            GitCliProvider._absolute_host_path(
-                "/agent.sock", windows_host=False
-            )
-        )
+        for path in ("/agent.sock", "\\agent.sock"):
+            with self.subTest(path=path):
+                self.assertFalse(GitCliProvider._absolute_host_path(path))
+        for path in (
+            "C:/agent.sock",
+            "C:\\agent.sock",
+            "//server/share/agent.sock",
+            "\\\\server\\share\\agent.sock",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(GitCliProvider._absolute_host_path(path))
 
     def test_known_hosts_path_with_whitespace_fails_closed(self):
         with self.assertRaisesRegex(ResolutionError, "whitespace"):
@@ -1343,16 +1347,8 @@ class GitCliProviderTests(unittest.TestCase):
             ])
 
     def test_normalized_known_hosts_path_is_revalidated(self):
-        absolute = (
-            "C:/trusted/known_hosts"
-            if os.name == "nt"
-            else "/trusted/known_hosts"
-        )
-        unsafe = (
-            "C:/unsafe dir/known_hosts"
-            if os.name == "nt"
-            else "/unsafe dir/known_hosts"
-        )
+        absolute = "C:/trusted/known_hosts"
+        unsafe = "C:/unsafe dir/known_hosts"
         with mock.patch(
             "scripts.runtime_adapter.os.path.abspath",
             return_value=unsafe,
@@ -1369,11 +1365,7 @@ class GitCliProviderTests(unittest.TestCase):
     def test_ssh_agent_is_scoped_to_its_repository_binding(self):
         instance_id = self.REPO_ID
         control_id = self.REPO_ID + 1
-        socket = (
-            "C:/run/instance-agent.sock"
-            if os.name == "nt"
-            else "/run/instance-agent.sock"
-        )
+        socket = "C:/run/instance-agent.sock"
         provider = GitCliProvider([
             GitRepositoryBinding(
                 instance_id,
@@ -1400,10 +1392,7 @@ class GitCliProviderTests(unittest.TestCase):
                     GitCliProvider([GitRepositoryBinding(self.REPO_ID, remote)])
 
     def test_windows_root_relative_remote_fails_closed(self):
-        remotes = ["\\repo.git"]
-        if os.name == "nt":
-            remotes.append("/repo.git")
-        for remote in remotes:
+        for remote in ("\\repo.git", "/repo.git"):
             with self.subTest(remote=remote):
                 with self.assertRaisesRegex(ResolutionError, "root-relative"):
                     GitCliProvider([
