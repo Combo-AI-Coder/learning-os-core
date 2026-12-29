@@ -78,7 +78,7 @@ def _parser():
     checkpoint.add_argument("--blockers", type=json.loads, metavar="JSON")
 
     evidence = command("evidence", "record_evidence", "Append an observation", "topic", "subtopic", "summary")
-    for option in ("kind", "domain", "concept", "capability", "objective", "assistance"):
+    for option in ("kind", "domain", "concept", "capability", "objective", "assistance", "attempt-id"):
         evidence.add_argument(f"--{option}")
     evidence.add_argument("--direction", choices=sorted(schema.EDIR))
     for option in ("diagnosticity", "novelty", "confidence"):

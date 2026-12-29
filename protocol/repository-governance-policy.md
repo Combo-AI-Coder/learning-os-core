@@ -67,7 +67,7 @@ Before proposing Core integration:
 2. fresh-read canonical Core `main` and decision-relevant product files;
 3. create a feature branch from the observed baseline;
 4. keep the change within product Core scope and use only synthetic/public-safe fixtures;
-5. run `python scripts/validate_learning_os.py . --core` and fast targeted unit tests for the affected behavior. Changes to first-use or transport behavior require the full `tests/test_first_use.py` suite locally or in CI;
+5. run `python scripts/validate_learning_os.py . --core` (with `$env:PYTHONUTF8 = '1'` in PowerShell) and fast targeted unit tests for the affected behavior. Changes to first-use or transport behavior require the full `tests/test_first_use.py` suite locally or in CI;
 6. inspect the exact PR diff and current platform checks/reviews;
 7. merge only through the repository's protected-branch path;
 8. fresh-read merged `main`.
@@ -98,6 +98,6 @@ Runtime-Control is product deployment authority and stays minimal. Private Contr
 
 The split architecture exists so Core can use strict protected-branch governance without blocking ordinary Instance persistence. The semantic Core contract requires pull-request mutation, no force push/deletion, and the checks declared in `config/core.yaml`. Current platform settings are runtime evidence and must be fresh-checked when they matter.
 
-Ubuntu `validate` is the required PR check and runs on PRs, pushes to `main`, tag pushes, and manual `workflow_dispatch` runs. Windows validation and its `validate-windows` aggregate run on pushes to `main`, tag pushes, and manual dispatch.
+Every PR, main or tag push and manual run uses four hosted Windows shards. The required `validate` job runs the synthetic Instance and deployment checks only after the shards succeed. The `validate-windows` aggregate remains for non-PR runs.
 
 Add new write classes or paths only when a real product/operational need appears. Do not recreate a generic project/session workflow database inside Core. If a future collaboration mechanism has independent product/runtime value, justify it by that value rather than by continuity of a particular Agent implementation.

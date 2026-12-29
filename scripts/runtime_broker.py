@@ -36,6 +36,7 @@ from scripts.runtime_adapter import (
     CasConflict,
     DeploymentGuard,
     DeploymentResolver,
+    GitCliProvider,
     GuardRejected,
     RepositoryProvider,
     ResolutionError,
@@ -107,12 +108,6 @@ BRANCH_REGISTRY_REQUIRED_FIELDS = frozenset({
     "topic",
     "branches",
 })
-WINDOWS_RESERVED_BASENAMES = frozenset({
-    "CON", "PRN", "AUX", "NUL",
-    *(f"COM{index}" for index in range(1, 10)),
-    *(f"LPT{index}" for index in range(1, 10)),
-})
-
 def _relative_path(value: object, where: str) -> str:
     if not isinstance(value, str) or not value:
         raise ResolutionError(f"{where} must be a non-empty repository path")
@@ -147,18 +142,16 @@ def _relative_path(value: object, where: str) -> str:
 
 def _candidate_output_path(root: Path, path: str) -> Path:
     pure = PurePosixPath(path)
-    if os.name == "nt":
-        for part in pure.parts:
-            normalized = part.rstrip(" .")
-            stem = normalized.split(".", 1)[0].upper()
-            if (
-                ":" in part
-                or normalized != part
-                or stem in WINDOWS_RESERVED_BASENAMES
-            ):
-                raise GuardRejected(
-                    "candidate repository path is unsafe on Windows"
-                )
+    for part in pure.parts:
+        normalized = part.rstrip(" .")
+        if (
+            ":" in part
+            or normalized != part
+            or GitCliProvider._windows_reserved_component(part)
+        ):
+            raise GuardRejected(
+                "candidate repository path is unsafe on Windows"
+            )
     base = root.resolve(strict=True)
     candidate = root.joinpath(*pure.parts).resolve(strict=False)
     try:

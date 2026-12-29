@@ -27,9 +27,9 @@ import yaml
 
 from scripts.reference_host import ReferenceLearningHost
 from scripts.runtime_adapter import (
-    CasConflict, DeploymentGuard, GuardRejected, PreparedFirstUseStep,
-    ResolutionError, SessionDeploymentContext, SyntheticPreparedGitProvider,
-    _load_contract, load_locator,
+    CasConflict, DeploymentGuard, EXACT_COMMIT, GuardRejected,
+    PreparedFirstUseStep, ResolutionError, SessionDeploymentContext,
+    SyntheticPreparedGitProvider, _load_contract, load_locator,
 )
 from scripts.runtime_broker import (
     CANDIDATE_YAML_MAX_BYTES, RuntimeSessionBroker,
@@ -810,9 +810,9 @@ class SyntheticFirstUseService:
             owned.append(control)
             if control.repository_id != rc["repository_id"]:
                 raise FirstUseRejected("target_identity_conflict")
-            text, _, head = self.provider.read_text(rc["repository_id"], control.commit_sha, rc["contract_path"])
-            if head != control.commit_sha:
+            if not isinstance(control.commit_sha, str) or not EXACT_COMMIT.fullmatch(control.commit_sha):
                 raise FirstUseRejected("stale_deployment")
+            text, _ = self.provider.read_materialized_text(control, rc["contract_path"])
             contract = _load_contract(text)
             if any(f.severity == "error" for f in validate_deployment_contract_document(contract, raw_text=text)):
                 raise FirstUseRejected("invalid_deployment")
@@ -867,7 +867,10 @@ class SyntheticFirstUseService:
                 inst["repository_id"], rc["repository_id"], rc["canonical_ref"], rc["contract_path"])
             if receipt and (asdict(context) != receipt["deployment"] or control.commit_sha != receipt["control_head"]):
                 raise FirstUseRejected("stale_deployment")
-            self.guard.assert_snapshot_current(context, self.guard.snapshot(context))
+            live = self.guard.snapshot(context)
+            self.guard.assert_snapshot_current(context, live)
+            if live.control_head != control.commit_sha:
+                raise FirstUseRejected("stale_deployment")
             return context, control.commit_sha, instance.commit_sha
         finally:
             # Try every owned cleanup; cleanup failure never permits activation.

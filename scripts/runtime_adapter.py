@@ -14,7 +14,6 @@ import json
 import os
 import re
 import shlex
-import signal
 import subprocess
 import threading
 import time
@@ -688,15 +687,11 @@ class GitCliProvider:
                     )
             if re.match(r"^[A-Za-z]:[^/\\]", remote):
                 raise ResolutionError("drive-relative Git repository remote is unsafe")
-            windows_root_relative = (
+            root_relative = (
                 (remote.startswith("\\") and not remote.startswith("\\\\"))
-                or (
-                    os.name == "nt"
-                    and remote.startswith("/")
-                    and not remote.startswith("//")
-                )
+                or (remote.startswith("/") and not remote.startswith("//"))
             )
-            if windows_root_relative:
+            if root_relative:
                 raise ResolutionError(
                     "root-relative Git repository remote is unsafe"
                 )
@@ -796,18 +791,12 @@ class GitCliProvider:
             owned.cleanup()
 
     @staticmethod
-    def _absolute_host_path(
-        value: str, *, windows_host: bool | None = None
-    ) -> bool:
-        if windows_host is None:
-            windows_host = os.name == "nt"
-        if windows_host:
-            return (
-                value.startswith("\\\\")
-                or value.startswith("//")
-                or bool(re.match(r"^[A-Za-z]:[/\\]", value))
-            )
-        return value.startswith("/")
+    def _absolute_host_path(value: str) -> bool:
+        return (
+            value.startswith("\\\\")
+            or value.startswith("//")
+            or bool(re.match(r"^[A-Za-z]:[/\\]", value))
+        )
 
     @classmethod
     def _normalize_known_hosts_path(cls, value: str) -> str:
@@ -840,13 +829,7 @@ class GitCliProvider:
 
     @staticmethod
     def _fetch_process_kwargs() -> dict[str, object]:
-        if os.name == "nt":
-            return {
-                "creationflags": getattr(
-                    subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-                )
-            }
-        return {"start_new_session": True}
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
 
     @staticmethod
     def _cleanup_checkout_tempdir(
@@ -874,8 +857,6 @@ class GitCliProvider:
 
     @staticmethod
     def _windows_descendant_pids(root_pid: int) -> tuple[int, ...]:
-        if os.name != "nt":
-            return ()
         try:
             import ctypes
             from ctypes import wintypes
@@ -952,28 +933,21 @@ class GitCliProvider:
     @staticmethod
     def _terminate_process_tree(process: subprocess.Popen) -> None:
         leader_running = process.poll() is None
-        if os.name == "nt":
-            descendants = GitCliProvider._windows_descendant_pids(process.pid)
-            targets = (process.pid, *reversed(descendants))
-            for pid in targets:
-                try:
-                    subprocess.run(
-                        ["taskkill", "/PID", str(pid), "/T", "/F"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=10,
-                        check=False,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    continue
-            if leader_running and process.poll() is None:
-                process.kill()
-        else:
+        descendants = GitCliProvider._windows_descendant_pids(process.pid)
+        targets = (process.pid, *reversed(descendants))
+        for pid in targets:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except OSError:
-                if leader_running:
-                    process.kill()
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+        if leader_running and process.poll() is None:
+            process.kill()
         if process.poll() is None:
             try:
                 process.wait(timeout=10)
@@ -1406,34 +1380,36 @@ class GitCliProvider:
             )
         return path, sha, mode
 
-    def _object_header(
-        self, repo: Path, sha: str
-    ) -> tuple[str, int]:
-        if not EXACT_COMMIT.fullmatch(sha):
-            raise ResolutionError("Git object identity is not exact")
-        raw = self._git_bytes(
-            "cat-file",
-            "--batch-check=%(objectname) %(objecttype) %(objectsize)",
-            cwd=repo,
-            input_bytes=(sha + "\n").encode("ascii"),
-            extra_env={"GIT_NO_LAZY_FETCH": "1"},
-        )
+    @staticmethod
+    def _parse_object_header(sha: str, header: bytes) -> tuple[str, int]:
         try:
-            line = raw.decode("ascii").strip()
+            parts = header.decode("ascii").split()
         except UnicodeDecodeError:
             raise ResolutionError("Git object header is invalid") from None
-        parts = line.split()
-        if len(parts) != 3 or parts[0] != sha or not parts[2].isdigit():
+        if (len(header) > 128 or not header.endswith(b"\n") or len(parts) != 3
+                or parts[0] != sha or not parts[2].isdigit()):
             raise ResolutionError("Git object header is invalid")
         object_type, size = parts[1], int(parts[2])
-        if (
-            object_type in {"commit", "tag", "tree"}
-            and size > MAX_GIT_METADATA_OBJECT_BYTES
-        ):
-            raise ResolutionError(
-                "Git metadata object exceeds Runtime expanded-size budget"
-            )
+        if (object_type in {"commit", "tag", "tree"}
+                and size > MAX_GIT_METADATA_OBJECT_BYTES):
+            raise ResolutionError("Git metadata object exceeds Runtime expanded-size budget")
         return object_type, size
+
+    def _object_headers(self, repo: Path, identities: list[str]) -> list[tuple[str, int]]:
+        if any(not EXACT_COMMIT.fullmatch(sha) for sha in identities):
+            raise ResolutionError("Git object identity is not exact")
+        raw = self._git_bytes(
+            "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+            cwd=repo, input_bytes=("\n".join(identities) + "\n").encode("ascii"),
+            extra_env={"GIT_NO_LAZY_FETCH": "1"},
+        )
+        lines = raw.splitlines(keepends=True)
+        if len(lines) != len(identities):
+            raise ResolutionError("Git object header is invalid")
+        return [self._parse_object_header(sha, line) for sha, line in zip(identities, lines)]
+
+    def _object_header(self, repo: Path, sha: str) -> tuple[str, int]:
+        return self._object_headers(repo, [sha])[0]
 
     def _resolve_fetched_commit(self, repo: Path) -> str:
         current = self._git(
@@ -1464,15 +1440,10 @@ class GitCliProvider:
         raise ResolutionError("Git tag chain exceeds Runtime depth budget")
 
     def _commit_tree_sha(self, repo: Path, commit: str) -> str:
-        object_type, _ = self._object_header(repo, commit)
-        if object_type != "commit":
-            raise ResolutionError("Git object is not a commit")
-        raw = self._git_bytes(
-            "cat-file", "commit", commit,
-            cwd=repo,
-            extra_env={"GIT_NO_LAZY_FETCH": "1"},
-        )
-        return self._commit_tree_from_raw(raw)
+        if not EXACT_COMMIT.fullmatch(commit):
+            raise ResolutionError("Git object identity is not exact")
+        with self._object_batch(repo) as read:
+            return self._commit_tree_from_raw(read(commit, "commit"))
 
     @staticmethod
     def _commit_tree_from_raw(raw: bytes) -> str:
@@ -1517,32 +1488,9 @@ class GitCliProvider:
         cls._safe_path(full_path)
         return full_path, next_depth, next_expanded
 
-    def _tree_objects(
-        self, repo: Path, commit: str, *, allow_empty_root: bool = False
-    ) -> list[tuple[str, str, str, str]]:
-        return self._tree_objects_from_root(
-            repo, self._commit_tree_sha(repo, commit), allow_empty_root=allow_empty_root
-        )
-
-    def _tree_objects_from_root(
-        self, repo: Path, root_tree: str, *, allow_empty_root: bool = False
-    ) -> list[tuple[str, str, str, str]]:
-        # Internal traversal entry point. The caller must validate commit -> root.
-        pending_trees: list[tuple[str, str, int]] = [("", root_tree, 0)]
-        objects: list[tuple[str, str, str, str]] = []
-        listing_bytes = 0
-        expanded_path_bytes = 0
-        tree_cache: dict[str, bytes] = {}
-        unique_trees = {root_tree}
-        canonical_modes = {
-            b"40000": b"040000 tree",
-            b"100644": b"100644 blob",
-            b"100755": b"100755 blob",
-            b"120000": b"120000 blob",
-            b"160000": b"160000 commit",
-        }
-        if not EXACT_COMMIT.fullmatch(root_tree):
-            raise ResolutionError("Git object identity is not exact")
+    @contextmanager
+    def _object_batch(self, repo: Path, *, operation: str = "Git object batch read"):
+        """Read exact Git objects on demand, with one deadline and no lazy fetch."""
         env = self._env()
         env["GIT_NO_LAZY_FETCH"] = "1"
         try:
@@ -1556,7 +1504,7 @@ class GitCliProvider:
                 **self._fetch_process_kwargs(),
             )
         except OSError:
-            raise ResolutionError("Git tree read failed") from None
+            raise ResolutionError(f"{operation} failed") from None
 
         deadline = time.monotonic() + TREE_BATCH_READ_TIMEOUT_SECONDS
         timed_out = threading.Event()
@@ -1577,109 +1525,59 @@ class GitCliProvider:
         watchdog.start()
         try:
             if process.stdin is None or process.stdout is None:
-                raise ResolutionError("Git tree read failed")
-            while pending_trees:
-                prefix, tree_sha, depth = pending_trees.pop()
-                raw = tree_cache.get(tree_sha)
-                if raw is None:
-                    if timed_out.is_set() or time.monotonic() >= deadline:
-                        raise ResolutionError("Git tree read timed out")
-                    process.stdin.write((tree_sha + "\n").encode("ascii"))
-                    process.stdin.flush()
-                    header = process.stdout.readline(128)
-                    if timed_out.is_set() or time.monotonic() >= deadline:
-                        raise ResolutionError("Git tree read timed out")
-                    try:
-                        parts = header.decode("ascii").split()
-                    except UnicodeDecodeError:
-                        raise ResolutionError("Git object header is invalid") from None
-                    if (not header.endswith(b"\n") or len(parts) != 3
-                            or parts[0] != tree_sha or not parts[2].isdigit()):
-                        raise ResolutionError("Git object header is invalid")
-                    object_type, size = parts[1], int(parts[2])
-                    if (object_type in {"commit", "tag", "tree"}
-                            and size > MAX_GIT_METADATA_OBJECT_BYTES):
-                        raise ResolutionError(
-                            "Git metadata object exceeds Runtime expanded-size budget"
-                        )
-                    if object_type != "tree":
-                        raise ResolutionError("Git tree identity is not a tree")
-                    if listing_bytes + size > MAX_SNAPSHOT_TREE_LIST_BYTES:
-                        raise ResolutionError(
-                            "Git tree listing exceeds Runtime byte budget"
-                        )
-                    raw = process.stdout.read(size)
-                    if timed_out.is_set() or time.monotonic() >= deadline:
-                        raise ResolutionError("Git tree read timed out")
-                    if len(raw) != size:
-                        raise ResolutionError("Git tree content size differs")
-                    delimiter = process.stdout.read(1)
-                    if timed_out.is_set() or time.monotonic() >= deadline:
-                        raise ResolutionError("Git tree read timed out")
-                    if delimiter != b"\n":
-                        raise ResolutionError("Git tree content size differs")
-                    digest = hashlib.sha1(
-                        b"tree " + str(size).encode("ascii") + b"\0" + raw
-                    ).hexdigest()
-                    if digest != tree_sha:
-                        raise ResolutionError("Git tree content identity differs")
-                    if not raw:
-                        if allow_empty_root and not prefix and depth == 0 and tree_sha == root_tree:
-                            break
-                        raise ResolutionError("Git tree contains an empty directory")
-                    tree_cache[tree_sha] = raw
-                listing_bytes += len(raw)
-                if listing_bytes > MAX_SNAPSHOT_TREE_LIST_BYTES:
-                    raise ResolutionError(
-                        "Git tree listing exceeds Runtime byte budget"
-                    )
-                offset = 0
-                while offset < len(raw):
-                    end = raw.find(b"\0", offset)
-                    if end < 0 or end + 21 > len(raw):
-                        raise ResolutionError("Git tree contains an undecodable entry")
-                    try:
-                        mode_raw, name = raw[offset:end].split(b" ", 1)
-                    except ValueError:
-                        raise ResolutionError("Git tree contains an undecodable entry") from None
-                    if mode_raw not in canonical_modes:
-                        raise ResolutionError("Git tree contains an unsupported non-regular entry")
-                    sha_raw = raw[end + 1:end + 21].hex().encode("ascii")
-                    path, sha, mode, kind = self._decode_tree_object_record(
-                        canonical_modes[mode_raw] + b" " + sha_raw + b"\t" + name
-                    )
-                    offset = end + 21
-                    full_path, entry_depth, expanded_path_bytes = (
-                        self._expanded_tree_path(
-                            prefix, path, depth, expanded_path_bytes
-                        )
-                    )
-                    objects.append((full_path, sha, mode, kind))
-                    if len(objects) > MAX_SNAPSHOT_TREE_ENTRIES:
-                        raise ResolutionError(
-                            "Git tree exceeds Runtime entry budget"
-                        )
+                raise ResolutionError(f"{operation} failed")
+
+            def check_deadline():
+                if timed_out.is_set() or time.monotonic() >= deadline:
+                    raise ResolutionError(f"{operation} timed out")
+
+            def read(sha: str, kind: str, *, remaining: int | None = None,
+                     budget_error: str = "Git object exceeds budget") -> bytes:
+                if (not isinstance(sha, str) or not EXACT_COMMIT.fullmatch(sha)
+                        or kind not in {"commit", "tree", "blob"}):
+                    raise ResolutionError("Git object identity is not exact")
+                check_deadline()
+                process.stdin.write((sha + "\n").encode("ascii"))
+                process.stdin.flush()
+                header = process.stdout.readline(128)
+                check_deadline()
+                actual, size = self._parse_object_header(sha, header)
+                if actual != kind:
                     if kind == "tree":
-                        if sha not in unique_trees:
-                            unique_trees.add(sha)
-                            if len(unique_trees) > MAX_SNAPSHOT_TREE_OBJECTS:
-                                raise ResolutionError(
-                                    "Git tree exceeds Runtime subtree budget"
-                                )
-                        pending_trees.append((full_path, sha, entry_depth))
+                        raise ResolutionError("Git tree identity is not a tree")
+                    raise ResolutionError(f"Git object is not a {kind}")
+                if kind == "blob" and size > MAX_SNAPSHOT_BLOB_BYTES:
+                    raise ResolutionError("Git snapshot blob exceeds Runtime size budget")
+                if remaining is not None and size > remaining:
+                    raise ResolutionError(budget_error)
+                raw = process.stdout.read(size)
+                check_deadline()
+                if len(raw) != size:
+                    raise ResolutionError(f"Git {kind} content size differs")
+                delimiter = process.stdout.read(1)
+                check_deadline()
+                if delimiter != b"\n":
+                    raise ResolutionError(f"Git {kind} content size differs")
+                digest = hashlib.sha1(f"{kind} {size}\0".encode("ascii"))
+                digest.update(raw)
+                if digest.hexdigest() != sha:
+                    raise ResolutionError(f"Git {kind} content identity differs")
+                return raw
+
+            yield read
             process.stdin.close()
             if timed_out.is_set():
-                raise ResolutionError("Git tree read timed out")
+                raise ResolutionError(f"{operation} timed out")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise ResolutionError("Git tree read timed out")
+                raise ResolutionError(f"{operation} timed out")
             process.wait(timeout=remaining)
             if process.returncode:
-                raise ResolutionError("Git tree read failed")
+                raise ResolutionError(f"{operation} failed")
         except (OSError, subprocess.SubprocessError) as exc:
             if timed_out.is_set() or isinstance(exc, subprocess.TimeoutExpired):
-                raise ResolutionError("Git tree read timed out") from None
-            raise ResolutionError("Git tree read failed") from None
+                raise ResolutionError(f"{operation} timed out") from None
+            raise ResolutionError(f"{operation} failed") from None
         finally:
             watchdog.cancel()
             for pipe in (process.stdin, process.stdout):
@@ -1700,6 +1598,97 @@ class GitCliProvider:
                         process.wait()
             else:
                 process.wait()
+
+    def _tree_objects(
+        self, repo: Path, commit: str, *, allow_empty_root: bool = False
+    ) -> list[tuple[str, str, str, str]]:
+        return self._commit_objects(repo, commit, allow_empty_root=allow_empty_root)[1]
+
+    def _commit_objects(
+        self, repo: Path, commit: str, *, allow_empty_root: bool = False
+    ) -> tuple[str, list[tuple[str, str, str, str]]]:
+        if not EXACT_COMMIT.fullmatch(commit):
+            raise ResolutionError("Git object identity is not exact")
+        with self._object_batch(repo, operation="Git tree read") as read:
+            root = self._commit_tree_from_raw(read(commit, "commit"))
+            return root, self._walk_tree(read, root, allow_empty_root=allow_empty_root)
+
+    def _tree_objects_from_root(
+        self, repo: Path, root_tree: str, *, allow_empty_root: bool = False
+    ) -> list[tuple[str, str, str, str]]:
+        # Internal traversal entry point. The caller must validate commit -> root.
+        if not EXACT_COMMIT.fullmatch(root_tree):
+            raise ResolutionError("Git object identity is not exact")
+        with self._object_batch(repo, operation="Git tree read") as read:
+            return self._walk_tree(read, root_tree, allow_empty_root=allow_empty_root)
+
+    def _walk_tree(
+        self, read: Callable[..., bytes], root_tree: str, *, allow_empty_root: bool
+    ) -> list[tuple[str, str, str, str]]:
+        pending_trees: list[tuple[str, str, int]] = [("", root_tree, 0)]
+        objects: list[tuple[str, str, str, str]] = []
+        listing_bytes = 0
+        expanded_path_bytes = 0
+        tree_cache: dict[str, bytes] = {}
+        unique_trees = {root_tree}
+        canonical_modes = {
+            b"40000": b"040000 tree",
+            b"100644": b"100644 blob",
+            b"100755": b"100755 blob",
+            b"120000": b"120000 blob",
+            b"160000": b"160000 commit",
+        }
+        while pending_trees:
+            prefix, tree_sha, depth = pending_trees.pop()
+            raw = tree_cache.get(tree_sha)
+            if raw is None:
+                raw = read(tree_sha, "tree",
+                           remaining=MAX_SNAPSHOT_TREE_LIST_BYTES - listing_bytes,
+                           budget_error="Git tree listing exceeds Runtime byte budget")
+                if not raw:
+                    if allow_empty_root and not prefix and depth == 0 and tree_sha == root_tree:
+                        break
+                    raise ResolutionError("Git tree contains an empty directory")
+                tree_cache[tree_sha] = raw
+            listing_bytes += len(raw)
+            if listing_bytes > MAX_SNAPSHOT_TREE_LIST_BYTES:
+                raise ResolutionError(
+                    "Git tree listing exceeds Runtime byte budget"
+                )
+            offset = 0
+            while offset < len(raw):
+                end = raw.find(b"\0", offset)
+                if end < 0 or end + 21 > len(raw):
+                    raise ResolutionError("Git tree contains an undecodable entry")
+                try:
+                    mode_raw, name = raw[offset:end].split(b" ", 1)
+                except ValueError:
+                    raise ResolutionError("Git tree contains an undecodable entry") from None
+                if mode_raw not in canonical_modes:
+                    raise ResolutionError("Git tree contains an unsupported non-regular entry")
+                sha_raw = raw[end + 1:end + 21].hex().encode("ascii")
+                path, sha, mode, kind = self._decode_tree_object_record(
+                    canonical_modes[mode_raw] + b" " + sha_raw + b"\t" + name
+                )
+                offset = end + 21
+                full_path, entry_depth, expanded_path_bytes = (
+                    self._expanded_tree_path(
+                        prefix, path, depth, expanded_path_bytes
+                    )
+                )
+                objects.append((full_path, sha, mode, kind))
+                if len(objects) > MAX_SNAPSHOT_TREE_ENTRIES:
+                    raise ResolutionError(
+                        "Git tree exceeds Runtime entry budget"
+                    )
+                if kind == "tree":
+                    if sha not in unique_trees:
+                        unique_trees.add(sha)
+                        if len(unique_trees) > MAX_SNAPSHOT_TREE_OBJECTS:
+                            raise ResolutionError(
+                                "Git tree exceeds Runtime subtree budget"
+                            )
+                    pending_trees.append((full_path, sha, entry_depth))
         return objects
 
     def _tree_entries(
@@ -2759,6 +2748,19 @@ class SyntheticPreparedGitProvider(GitCliProvider):
             raise ResolutionError("prepared tree is not the exact single-path effect")
         return verified
 
+    def _first_use_export(self, repo: Path, identities: dict[str, str]) -> dict[str, list[str]]:
+        # Charge each distinct object once before reading it. The serialized
+        # descriptor, framing and base64 expansion are checked separately.
+        objects = {}
+        remaining = self.FIRST_USE_ARTIFACT_LIMIT
+        with self._object_batch(repo) as read:
+            for sha, kind in identities.items():
+                raw = read(sha, kind, remaining=remaining,
+                           budget_error="prepared first-use objects exceed budget")
+                remaining -= len(raw)
+                objects[sha] = [kind, base64.b64encode(raw).decode("ascii")]
+        return objects
+
     def _first_use_load(self, step: PreparedFirstUseStep):
         if not isinstance(step, PreparedFirstUseStep):
             raise ResolutionError("missing prepared first-use evidence")
@@ -2870,10 +2872,7 @@ class SyntheticPreparedGitProvider(GitCliProvider):
             identities = {parent: "commit", candidate: "commit", tree: "tree", d["parent_tree"]: "tree"}
             for commit in (parent, candidate):
                 identities.update({sha: kind for _, sha, _, kind in verified[commit]})
-            objects = {}
-            for sha, kind in identities.items():
-                raw = self._git_bytes("cat-file", kind, sha, cwd=repo)
-                objects[sha] = [kind, base64.b64encode(raw).decode("ascii")]
+            objects = self._first_use_export(repo, identities)
             artifact = self._first_use_json(dict(descriptor=d, objects=objects))
             if len(artifact) > self.FIRST_USE_ARTIFACT_LIMIT:
                 raise ResolutionError("prepared first-use objects exceed budget")
@@ -2969,12 +2968,17 @@ class SyntheticPreparedGitProvider(GitCliProvider):
             raise ResolutionError("first-use artifact envelope exceeds budget")
         td, repo, commit, _, _, _ = self._checkout_branch(binding, branch_ref, allow_empty_root=True)
         try:
-            tree = self._commit_tree_sha(repo, commit)
-            entries = self._tree_entries(repo, commit, allow_empty_root=True)
+            tree, objects = self._commit_objects(repo, commit, allow_empty_root=True)
+            entries = [item[:3] for item in objects if item[3] == "blob"]
             if any(path != "README.md" for path, _, _ in entries):
                 raise ResolutionError("object_conflict")
-            identities = {commit, tree, *(sha for _, sha, _ in entries)}
-            payload = sum(int(self._git("cat-file", "-s", sha, cwd=repo)) for sha in identities)
+            identities = {commit: "commit", tree: "tree", **{sha: "blob" for _, sha, _ in entries}}
+            payload = 0
+            headers = self._object_headers(repo, list(identities))
+            for expected, (actual, size) in zip(identities.values(), headers):
+                if actual != expected:
+                    raise ResolutionError("Git object header is invalid")
+                payload += size
             if payload > self.FIRST_USE_BASELINE_LIMIT:
                 raise ResolutionError("first-use baseline objects exceed artifact budget")
             return dict(head=commit, tree=tree, entries=entries)

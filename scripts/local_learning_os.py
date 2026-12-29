@@ -24,6 +24,7 @@ else:
 
 
 SLUG_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
+ATTEMPT_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
 _DEFAULT_MILESTONES = object()
 TEACHING_GUIDANCE = (
     "Orient the learner in the system, explain why this step matters, and connect it to established knowledge.",
@@ -48,6 +49,13 @@ def _slug(value, label):
     if (not isinstance(value, str) or not re.fullmatch(SLUG_PATTERN, value)
             or PureWindowsPath(value).is_reserved()):
         raise ValueError(f"Invalid {label} slug: {value!r}")
+    return value
+
+
+def _attempt_id(value):
+    if (not isinstance(value, str) or not re.fullmatch(ATTEMPT_ID_PATTERN, value)
+            or ".." in value):
+        raise ValueError(f"Invalid attempt_id: {value!r}")
     return value
 
 
@@ -317,9 +325,20 @@ def _probe_pointers(core_root, directory, filename):
 _WINDOWS_LINK_UNAVAILABLE = {1, 5, 17, 50, 1314}
 
 
-def _atomic_write(path, text, *, create):
+def _require_windows():
+    if os.name != "nt":
+        raise NotImplementedError(
+            f"Local Learning OS writes require Windows (os.name='nt'), found {os.name!r}"
+        )
+
+
+def _atomic_write(path, text, *, create, exclusive_rename=False):
+    _require_windows()
     path.parent.mkdir(parents=True, exist_ok=True)
-    prefix = f".los-{path.name}.tmp-" if create else ".los-tmp-"
+    if create:
+        prefix = f".los-fixed-{path.name}.tmp-" if exclusive_rename else f".los-{path.name}.tmp-"
+    else:
+        prefix = ".los-tmp-"
     file = tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", newline="\n", dir=path.parent, delete=False, prefix=prefix,
     )
@@ -328,14 +347,19 @@ def _atomic_write(path, text, *, create):
         with file:
             file.write(text)
         if create:
+            if exclusive_rename:
+                # Windows rename within the same directory is atomic and fails
+                # with FileExistsError if the target already exists.
+                os.rename(temporary, path)
+                return True
             try:
                 os.link(temporary, path)
             except OSError as exc:
                 # Some Windows volumes and restricted directories allow normal
                 # file creation but reject hard links. Windows rename within
-                # this directory fails if another writer won the name. POSIX
-                # rename can replace the winner and must never be used here.
-                if os.name != "nt" or getattr(exc, "winerror", None) not in _WINDOWS_LINK_UNAVAILABLE:
+                # this directory fails with FileExistsError if another writer
+                # won the name.
+                if getattr(exc, "winerror", None) not in _WINDOWS_LINK_UNAVAILABLE:
                     raise
                 os.rename(temporary, path)
                 return True
@@ -467,16 +491,20 @@ class LocalLearningOS:
 
     @contextmanager
     def _write_lock(self):
+        _require_windows()
+        import msvcrt
+
         # Serialize local writers without adding a file to the learner's worktree.
         key = sha256(os.fsencode(os.path.normcase(self.instance_root))).hexdigest()
-        with (Path(tempfile.gettempdir()) / f"learning-os-{key}.lock").open("ab") as lock:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock, fcntl.LOCK_EX)
-            yield
+        lock_path = Path(tempfile.gettempdir()) / f"learning-os-{key}.lock"
+        with lock_path.open("a+b") as lock:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
     def _supported_versions(self):
         return schema.supported_instance_state_schemas(_read_yaml(self.core_root / "config/core.yaml"))
@@ -493,7 +521,7 @@ class LocalLearningOS:
         if issues:
             raise ValueError(issues[0].render())
 
-    def _save(self, documents, *, replace=()):
+    def _save(self, documents, *, replace=(), exclusive_rename=False):
         """Preflight all files. Undo only our own published bytes on a caught I/O failure."""
         prepared = []
         supported = self._supported_versions()
@@ -515,7 +543,11 @@ class LocalLearningOS:
         try:
             for item in prepared:
                 relative, path, content, before = item
-                if _atomic_write(path, content, create=before is None) is False:
+                if exclusive_rename and before is None:
+                    clean = _atomic_write(path, content, create=True, exclusive_rename=True)
+                else:
+                    clean = _atomic_write(path, content, create=before is None)
+                if clean is False:
                     pending.append(relative)
                 published.append(item)
         except OSError as exc:
@@ -536,8 +568,8 @@ class LocalLearningOS:
 
         return pending
 
-    def _result(self, documents, commit_message, auto_commit, *, replace=(), **fields):
-        pending = self._save(documents, replace=replace) if documents else []
+    def _result(self, documents, commit_message, auto_commit, *, replace=(), exclusive_rename=False, **fields):
+        pending = self._save(documents, replace=replace, exclusive_rename=exclusive_rename) if documents else []
         changed = list(documents)
         result = dict(mode="local", runtime_authority="not_checked", yaml_saved=bool(changed),
                       git_status="not_requested", changed_paths=changed, **fields)
@@ -1189,13 +1221,33 @@ class LocalLearningOS:
             return self._save_edit(relative, previous, progress, f"Save Learning OS checkpoint for {topic}/{subtopic}",
                                    auto_commit, "progress")
 
+    def _find_or_prepare_evidence(self, suffix, fields, *, conflict_label):
+        pattern = re.compile(rf"evi_\d{{8}}T\d{{6}}_{suffix}\.yaml")
+        matches = [entry.stem for entry in self._entries("evidence") if pattern.fullmatch(entry.name)]
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous {conflict_label}: multiple records ({', '.join(matches)})")
+        if matches:
+            evidence_id = matches[0]
+            existing = self._read_evidence(evidence_id)
+            if existing is None or any(existing.get(key) != value for key, value in fields.items()):
+                raise ValueError(f"Conflicting {conflict_label} at {evidence_id}")
+            return evidence_id, {}
+        now = datetime.now(UTC)
+        evidence_id = f"evi_{now:%Y%m%dT%H%M%S}_{suffix}"
+        relative = f"evidence/{evidence_id}.yaml"
+        return evidence_id, {relative: _document("evidence", now, id=evidence_id, observed_at=now.isoformat(), **fields)}
+
     def record_evidence(self, topic, subtopic, *, summary, kind="learner_explanation",
                         direction="deferred", diagnosticity="low", novelty="low",
                         confidence="low", domain=None, concept=None, capability="explanation",
-                        objective=None, assistance=None, auto_commit=False):
-        """Append an immutable observation with an optional capability target."""
+                        objective=None, assistance=None, attempt_id=None, auto_commit=False):
+        """Append an immutable observation with an optional capability target and retry ID."""
         base = self._topic_path(topic)
         unit = self._subtopic_path(topic, subtopic)
+        if attempt_id is not None:
+            _attempt_id(attempt_id)
+            if concept is None and (domain is not None or capability != "explanation"):
+                raise ValueError("domain and non-default capability require a concept when attempt_id is supplied")
         if kind == "reinterpretation":
             raise ValueError("Use reinterpret_evidence to link the original observation")
         observation = {"kind": _text(kind, "kind"), "summary": _text(summary, "summary")}
@@ -1226,6 +1278,14 @@ class LocalLearningOS:
             if objective is not None:
                 context["execution"] = {"objective": objective}
             fields = dict(observation=observation, interpretation=interpretation, targets=targets, context=context)
+            if attempt_id is not None:
+                # Domain-separate attempt hashes from reinterpret_evidence content hashes.
+                suffix = sha256(b"record_evidence_attempt\x00" + attempt_id.encode("utf-8")).hexdigest()[:32]
+                evidence_id, documents = self._find_or_prepare_evidence(
+                    suffix, fields, conflict_label=f"evidence for attempt_id {attempt_id!r}",
+                )
+                return self._result(documents, f"Record Learning OS evidence for {topic}/{subtopic}", auto_commit,
+                                    exclusive_rename=True, evidence_id=evidence_id)
             # Recover only a pending publication with the very same hard link.
             # Identical descriptions of independent attempts normally get distinct IDs.
             for entry in self._path("evidence").glob(".los-evi_*.yaml.tmp-*"):
@@ -1281,23 +1341,10 @@ class LocalLearningOS:
                           context={key: scope[key] for key in ("topic", "subtopic") if key in scope})
             # A lost receipt can be recovered by resubmitting the same scoped interpretation.
             suffix = sha256(json.dumps(fields, sort_keys=True).encode("utf-8")).hexdigest()[:32]
-            pattern = re.compile(r"evi_\d{8}T\d{6}_" + suffix + r"\.yaml")
-            documents = {}
-            for entry in self._entries("evidence"):
-                if not pattern.fullmatch(entry.name):
-                    continue
-                report_id = entry.stem
-                existing = self._read_evidence(report_id)
-                if existing is None or any(existing.get(key) != value for key, value in fields.items()):
-                    raise ValueError(f"Conflicting interpretation at {report_id}")
-                break
-            else:
-                now = datetime.now(UTC)
-                report_id = f"evi_{now:%Y%m%dT%H%M%S}_{suffix}"
-                relative = f"evidence/{report_id}.yaml"
-                documents[relative] = _document("evidence", now, id=report_id, observed_at=now.isoformat(), **fields)
-            return self._result(documents, "Reinterpret learning evidence", auto_commit, evidence_id=report_id,
-                                source_evidence_id=evidence_id, independent_performance=False, knowledge_updated=False)
+            report_id, documents = self._find_or_prepare_evidence(suffix, fields, conflict_label="interpretation")
+            return self._result(documents, "Reinterpret learning evidence", auto_commit, exclusive_rename=True,
+                                evidence_id=report_id, source_evidence_id=evidence_id,
+                                independent_performance=False, knowledge_updated=False)
 
     def reconcile_knowledge(self, domain, concept, capability, *, state, confidence, basis_summary,
                             support_evidence_refs=None, challenge_evidence_refs=None,

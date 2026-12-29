@@ -1,8 +1,9 @@
 # Local Learning OS quickstart
 
 Use Python 3.12 with PyYAML installed in the interpreter that runs the scripts.
-Choose an Instance directory separate from the Core checkout. An empty path is
-enough to start. To track the Instance with Git, run `git init /path/to/instance`.
+Local writes require Windows (`os.name == "nt"`). Choose an Instance directory
+separate from the Core checkout. An empty path is enough to start. To track the
+Instance with Git, run `git init $instance`.
 
 Use this path to learn from local files. A write receipt with `yaml_saved: true`
 confirms the files in `changed_paths`. A separate `validate` result with
@@ -25,21 +26,33 @@ step you want to try.
 After setup, `checkpoint_saved: false` means the first learning position
 is still to be saved. When `checkpoint_target` is empty, add a unit first.
 
-```sh
-python scripts/los_cli.py --instance /path/to/instance init-topic geometry "Geometry" "Explain geometric relationships" --subtopic triangles --domain geometry
-python scripts/los_cli.py --instance /path/to/instance list --json
-python scripts/los_cli.py --instance /path/to/instance context geometry
-python scripts/los_cli.py --instance /path/to/instance checkpoint geometry triangles --expected-revision 1 --return-point "Compare two similar triangles"
-python scripts/los_cli.py --instance /path/to/instance evidence geometry triangles "Explained why corresponding angles match" --concept similarity --assistance "Used a diagram" --direction support --diagnosticity medium --confidence medium
+```powershell
+$instance = Join-Path ([IO.Path]::GetTempPath()) ("learning-os-demo-" + [guid]::NewGuid().ToString("N"))
+$attemptId = [guid]::NewGuid().ToString("N")
+python scripts/los_cli.py --instance $instance init-topic geometry "Geometry" "Explain geometric relationships" --subtopic triangles --domain geometry
+python scripts/los_cli.py --instance $instance list --json
+python scripts/los_cli.py --instance $instance context geometry
+python scripts/los_cli.py --instance $instance checkpoint geometry triangles --expected-revision 1 --return-point "Compare two similar triangles"
+python scripts/los_cli.py --instance $instance evidence geometry triangles "Explained why corresponding angles match" --attempt-id $attemptId --concept similarity --assistance "Used a diagram" --direction support --diagnosticity medium --confidence medium
 ```
 
-Replace `EVIDENCE_ID` with the ID returned by `evidence`.
+Generate a new `attempt_id` before sending each distinct learner attempt (for
+example, `[guid]::NewGuid().ToString("N")` in PowerShell or `uuid4().hex` in
+Python). Reuse that exact ID only when retrying the same attempt after an
+interrupted call or lost receipt. Allowed characters are ASCII letters, digits,
+`.`, `_`, and `-` (starting with a letter or digit, up to 128 characters, no
+`..`).
 
-```sh
-python scripts/los_cli.py --instance /path/to/instance knowledge geometry similarity explanation --expected-revision 0 --state provisional --confidence medium --basis-summary "Explained one example" --support-evidence-refs '["EVIDENCE_ID"]'
-python scripts/los_cli.py --instance /path/to/instance context geometry
-python scripts/los_cli.py --instance /path/to/instance read-evidence EVIDENCE_ID
-python scripts/los_cli.py --instance /path/to/instance validate
+Replace `EVIDENCE_ID` with the ID returned by `evidence`. In Windows PowerShell
+5.1, escape double quotes inside JSON arguments passed to native executables
+(for example, `'[\"EVIDENCE_ID\"]'`). PowerShell 7.3+ accepts
+`'["EVIDENCE_ID"]'` directly.
+
+```powershell
+python scripts/los_cli.py --instance $instance knowledge geometry similarity explanation --expected-revision 0 --state provisional --confidence medium --basis-summary "Explained one example" --support-evidence-refs '[\"EVIDENCE_ID\"]'
+python scripts/los_cli.py --instance $instance context geometry
+python scripts/los_cli.py --instance $instance read-evidence EVIDENCE_ID
+python scripts/los_cli.py --instance $instance validate
 ```
 
 For each checkpoint, use the unit's Progress revision from `list` or `context`.
@@ -85,8 +98,8 @@ the interpretation, read the original and link the assessment to its ID.
 For example, if the learner later reports that a hint supplied the answer,
 record that report without inventing a second attempt.
 
-```sh
-python scripts/los_cli.py --instance /path/to/instance reinterpret-evidence EVIDENCE_ID geometry similarity explanation "The diagram included the answer" --direction neutral --confidence high --diagnosticity low
+```powershell
+python scripts/los_cli.py --instance $instance reinterpret-evidence EVIDENCE_ID geometry similarity explanation "The diagram included the answer" --direction neutral --confidence high --diagnosticity low
 ```
 
 The original stays immutable. The same assessment returns the same ID.
@@ -105,9 +118,9 @@ You can record a goal first with `init-topic` and add a checkpoint target
 later. Supply the existing Topic ID, a new unit ID, the unit title and its
 objective. For example, after creating `geometry` above, run:
 
-```sh
-python scripts/los_cli.py --instance /path/to/instance append-subtopic geometry circles "Circles" "Compare radii and diameters" --domain geometry
-python scripts/los_cli.py --instance /path/to/instance context geometry circles
+```powershell
+python scripts/los_cli.py --instance $instance append-subtopic geometry circles "Circles" "Compare radii and diameters" --domain geometry
+python scripts/los_cli.py --instance $instance context geometry circles
 ```
 
 For MCP, call `append_subtopic` with `topic`, `subtopic`, `subtopic_title` and
@@ -130,10 +143,10 @@ To make a lasting change, use the revisions from fresh context.
 After the examples above, the Topic Progress revision is 2 and the
 Goal and Topic Plan revisions are both 1.
 
-```sh
-python scripts/los_cli.py --instance /path/to/instance revise-goal geometry --expected-revision 1 --purpose "Explain geometric relationships using scale"
-python scripts/los_cli.py --instance /path/to/instance set-primary-subtopic geometry circles --expected-revision 2
-python scripts/los_cli.py --instance /path/to/instance revise-plan geometry --expected-revision 1 --expected-progress-revision 3 --expected-parent-revision 2 --add-milestones '[{"id":"scale","title":"Compare two radii"}]' --suggested-sequence '["scale","start"]'
+```powershell
+python scripts/los_cli.py --instance $instance revise-goal geometry --expected-revision 1 --purpose "Explain geometric relationships using scale"
+python scripts/los_cli.py --instance $instance set-primary-subtopic geometry circles --expected-revision 2
+python scripts/los_cli.py --instance $instance revise-plan geometry --expected-revision 1 --expected-progress-revision 3 --expected-parent-revision 2 --add-milestones '[{\"id\":\"scale\",\"title\":\"Compare two radii\"}]' --suggested-sequence '[\"scale\",\"start\"]'
 ```
 
 `revise-goal` changes wording without rewriting plans. `set-primary-subtopic`
@@ -194,7 +207,7 @@ find Python on PATH, use the absolute path to the Python executable with PyYAML.
   "mcpServers": {
     "learning-os": {
       "command": "python",
-      "args": ["/path/to/learning-os-core/scripts/learning_os_mcp.py", "--instance", "/path/to/instance"]
+      "args": ["C:\\path\\to\\learning-os-core\\scripts\\learning_os_mcp.py", "--instance", "C:\\path\\to\\instance"]
     }
   }
 }
@@ -203,8 +216,10 @@ find Python on PATH, use the absolute path to the Python executable with PyYAML.
 For Codex CLI, register the same stdio command with
 [Codex MCP configuration](https://developers.openai.com/codex/mcp).
 
-```sh
-codex mcp add learning-os -- python /path/to/learning-os-core/scripts/learning_os_mcp.py --instance /path/to/instance
+```powershell
+$core = (Get-Location).Path
+$instance = Join-Path ([IO.Path]::GetTempPath()) ("learning-os-demo-" + [guid]::NewGuid().ToString("N"))
+codex mcp add learning-os -- python (Join-Path $core "scripts\learning_os_mcp.py") --instance $instance
 ```
 
 Start with `list_learning_state` to find a topic, then use
@@ -233,15 +248,25 @@ Check `git_status` separately from `yaml_saved`. The values are
 error identifies the saved files with `yaml_saved` true and `git_status` set
 to `unconfirmed`. CLI `--json` returns that receipt on stderr and MCP returns
 it as an error result. Check Git history
-and reread the saved state before retrying. For an observation, use
-`read-evidence EVIDENCE_ID` with the ID in the error. Repeating `evidence`
-normally creates another ID.
+and reread the saved state before retrying. For an observation recorded with
+`--attempt-id` (MCP: `attempt_id`), resending the same ID and exact fields
+returns the existing `evidence_id` with `unchanged: true`, `changed_paths: []`,
+and `git_status: unchanged` without writing again or retrying Git. Reusing that
+`attempt_id` with different fields or scope fails instead of writing. When
+`attempt_id` is supplied without `concept`, omit `domain` and leave
+`capability` at its default. A second
+independent attempt needs a new `attempt_id`, even if the description is
+identical. Without `attempt_id`, use `read-evidence EVIDENCE_ID` with the ID in
+the error; repeating `evidence` without an ID normally creates another ID.
 
-If `cleanup_status` is `incomplete`, publication succeeded but a temporary
-link remains. Read back the returned ID first. While the original link
-remains, an exact retry of the observation verifies file identity and the
-saved fields, returns the existing ID and retries cleanup. Once cleanup
-succeeds, identical descriptions can again represent distinct attempts.
+Numbered `attempt_id` and `reinterpret-evidence` records publish via
+non-overwriting Windows rename and do not leave unnumbered pending links. If
+`cleanup_status` is `incomplete`, publication succeeded but a temporary
+link remains. Read back the returned ID first. For calls without `attempt_id`,
+while the original link remains, an exact retry of the observation verifies
+file identity and the saved fields, returns the existing ID and retries cleanup.
+Once cleanup succeeds, identical unnumbered descriptions can again represent
+distinct attempts.
 
 On a caught write error, the local writer attempts to restore the files it
 published. A process exit can still leave a partial setup. Run
