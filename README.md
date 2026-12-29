@@ -31,12 +31,12 @@ and its full, lowercase 40-character head SHA. Using the CLI:
 
     gh workflow run validate.yml --ref main -f candidate_branch=BRANCH -f candidate_sha=FULL_COMMIT_SHA
 
-Linux and every Windows shard verify the checkout before installing or running
+The required validation job and every Windows shard verify a manual checkout before installing or running
 candidate code. A moved branch fails rather than testing the wrong revision.
 GitHub attaches this `workflow_dispatch` run to `main`: verify the logged checkout
-SHA and result in Linux and all four Windows shards. A manual result is neither
-a `push` check for `main` nor the Ubuntu PR check (which tests the merge result).
-The Windows shards still run only on pushes to `main`, tag pushes and manual runs.
+SHA and result in the required Windows validation job and all four Windows shards. A manual result is neither
+a `push` check for `main` nor the PR check (which tests the merge result).
+The Windows shards run on all workflow events, including pull requests.
 It does not merge anything or change the Runtime-Control deployment pin.
 
 ## Offline validation and retained evidence
@@ -134,14 +134,12 @@ Before proposing integration, run the Core validator and fast tests for the
 affected behavior. Changes to first-use or transport behavior also require the
 full `tests/test_first_use.py` suite locally or in CI.
 
-The required PR check is Ubuntu `validate` (15-minute limit). It runs on the
+The required PR check is Windows `validate` (15-minute job limit after all four shards succeed). It runs on the
 merge result for mergeable PRs, including drafts. Resolve merge conflicts
 before expecting a `pull_request` run. Feature branch pushes alone do not
 trigger validation.
 
-Pushes to `main`, tag pushes and manual runs trigger both `validate` and the
-four Windows shards (90 minutes each). The `validate-windows` job aggregates
-their results.
+Pull requests, pushes to `main`, tag pushes and manual runs trigger all four Windows shards (90 minutes each). The required `validate` job explicitly rejects any non-success shard and runs both existing synthetic CLI checks. The compatibility `validate-windows` aggregate remains on main/tag pushes and manual runs. Native POSIX CI is no longer a release gate; existing POSIX compatibility code remains and a Windows result is not proof of POSIX execution.
 
 The source-contract tests in `tests/test_ci_workflow.py` guard the trigger mapping
 and workflow structure.

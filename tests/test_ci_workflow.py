@@ -44,17 +44,18 @@ def check_workflow(document):
 
     jobs = document.get("jobs") or {}
     if set(jobs) != {"validate", "validate-windows-shard", "validate-windows"}:
-        raise ValueError("CI must define Linux validation, Windows shards, and their aggregate")
-    if jobs["validate"].get("runs-on") != "ubuntu-latest":
-        raise ValueError("Linux validation job must target ubuntu-latest")
+        raise ValueError("CI must define required validation, Windows shards, and their aggregate")
+    if jobs["validate"].get("runs-on") != "windows-latest":
+        raise ValueError("Required validation job must target windows-latest")
     if jobs["validate"].get("name", "validate") != "validate":
-        raise ValueError("Linux validation must report the required check name validate")
+        raise ValueError("Validation must report the required check name validate")
 
     windows_shards = jobs["validate-windows-shard"]
-    if "if" in jobs["validate"]:
-        raise ValueError("Linux validation must run on every workflow event")
-    if windows_shards.get("if") != "github.event_name != 'pull_request'":
-        raise ValueError("Windows validation shards must skip pull requests")
+    if (jobs["validate"].get("if") != "always()"
+            or jobs["validate"].get("needs") != ["validate-windows-shard"]):
+        raise ValueError("Required validation must explicitly observe all shards on every event")
+    if "if" in windows_shards:
+        raise ValueError("Windows validation shards must run on every event including pull requests")
     if windows_shards.get("runs-on") != "windows-latest":
         raise ValueError("Windows validation shards must target windows-latest")
     if windows_shards.get("strategy") != {
@@ -63,23 +64,25 @@ def check_workflow(document):
     }:
         raise ValueError("Windows validation must run shards 1..4 with fail-fast disabled")
 
+    shard_gate = {
+        "name": "Require all Windows validation shards to pass",
+        "env": {"SHARD_RESULT": "${{ needs.validate-windows-shard.result }}"},
+        "shell": "bash",
+        "run": 'test "$SHARD_RESULT" = "success"',
+    }
+    if jobs["validate"]["steps"][4] != shard_gate:
+        raise ValueError("Required validate must reject failed, missing, skipped or cancelled shards before candidate validation")
     if jobs["validate-windows"] != {
-        "runs-on": "ubuntu-latest",
+        "runs-on": "windows-latest",
         "needs": ["validate-windows-shard"],
         "if": "always() && github.event_name != 'pull_request'",
         "timeout-minutes": "5",
-        "steps": [
-            {
-                "name": "Require all Windows validation shards to pass",
-                "env": {"SHARD_RESULT": "${{ needs.validate-windows-shard.result }}"},
-                "run": 'test "$SHARD_RESULT" = "success"',
-            },
-        ],
+        "steps": [shard_gate],
     }:
         raise ValueError("validate-windows must skip pull requests and report shard failures on other events")
 
     pytest_commands = {
-        "validate": "python -m pytest -p no:cacheprovider -n auto --dist worksteal tests/",
+        "validate": None,  # the required job depends on the complete four-shard suite
         "validate-windows-shard": (
             "python -m pytest -p no:cacheprovider -p scripts.pytest_shard "
             "--shard-index=${{ matrix.shard }} --shard-count=4 -n auto --dist worksteal tests/"
@@ -99,7 +102,7 @@ def check_workflow(document):
             "python scripts/validate_learning_os.py . --core",
             pytest_command,
         ):
-            if required not in runs:
+            if required is not None and required not in runs:
                 raise ValueError(f"Job {name} must run {required}")
         setup_python = next(
             (step for step in steps if step.get("uses", "").startswith("actions/setup-python@")),
@@ -138,10 +141,13 @@ def check_workflow(document):
                 if (step.get("with") or {}).get("persist-credentials") != "false":
                     raise ValueError("actions/checkout must set persist-credentials: false")
 
-    linux_runs = "\n".join(s.get("run", "") for s in jobs["validate"]["steps"])
-    for flag in ("--instance", "--deployment"):
-        if flag not in linux_runs:
-            raise ValueError(f"Linux job must exercise {flag} CLI surface")
+    validation_steps = jobs["validate"]["steps"]
+    for flag, name in (("--instance", "Validate synthetic candidate Instance snapshot (validate_instance CLI surface)"),
+                       ("--deployment", "Validate synthetic offline split deployment (validate_deployment CLI surface)")):
+        selected = [s for s in validation_steps if s.get("name") == name]
+        if (len(selected) != 1 or selected[0].get("shell") != 'python -I "{0}"'
+                or flag not in selected[0].get("run", "") or "check=True" not in selected[0].get("run", "")):
+            raise ValueError(f"Required job must exercise {flag} CLI surface, failing on nonzero exit")
     win_runs = [step.get("run", "") for step in windows_shards["steps"]]
     if "git diff --check" not in win_runs:
         raise ValueError("Windows job must run git diff --check")
@@ -272,16 +278,23 @@ class CIWorkflowTests(unittest.TestCase):
             check_workflow(candidate)
 
 
-    def test_rejects_windows_jobs_running_on_pull_requests(self):
-        for job, condition in (("validate-windows-shard", None), ("validate-windows", "always()")):
+    def test_rejects_skipping_required_windows_shards_or_bypassing_aggregate(self):
+        for job, condition in (("validate-windows-shard", "github.event_name != 'pull_request'"),
+                               ("validate-windows", "always()")):
             with self.subTest(job=job):
                 candidate = copy.deepcopy(self.workflow)
-                if condition is None:
-                    del candidate["jobs"][job]["if"]
-                else:
-                    candidate["jobs"][job]["if"] = condition
+                candidate["jobs"][job]["if"] = condition
                 with self.assertRaises(ValueError):
                     check_workflow(candidate)
+        for change in ({"needs": []}, {"if": "success()"}):
+            candidate = copy.deepcopy(self.workflow)
+            candidate["jobs"]["validate"].update(change)
+            with self.assertRaises(ValueError):
+                check_workflow(candidate)
+        candidate = copy.deepcopy(self.workflow)
+        candidate["jobs"]["validate"]["steps"][4]["run"] = "true"
+        with self.assertRaises(ValueError):
+            check_workflow(candidate)
 
 if __name__ == "__main__":
     unittest.main()
