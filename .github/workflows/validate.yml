@@ -33,6 +33,12 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONPATH: '.'
     steps:
+      # Manual checks need Python before checkout. Only automatic runs cache dependencies.
+      - &manual_python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          python-version: '3.14'
       - &manual_target
         name: Resolve manual validation target
         id: manual_target
@@ -79,10 +85,12 @@ jobs:
           if actual != os.environ["EXPECTED_SHA"]:
               raise SystemExit("Branch head changed or does not match the requested SHA: " + actual)
           print("Exact validated input checkout: " + actual)
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - &automatic_python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: github.event_name != 'workflow_dispatch'
         with:
-          python-version: "3.12"
-          cache: ${{ github.event_name != 'workflow_dispatch' && 'pip' || '' }}
+          python-version: '3.14'
+          cache: pip
           cache-dependency-path: requirements-dev.txt
       - name: Require all Windows validation shards to pass
         env:
@@ -191,17 +199,14 @@ jobs:
       PYTHONUTF8: '1'
       PYTHONPATH: '.'
     steps:
+      - *manual_python
       - *manual_target
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ steps.manual_target.outputs.ref }}
           persist-credentials: false
       - *verify_manual_target
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.12'
-          cache: ${{ github.event_name != 'workflow_dispatch' && 'pip' || '' }}
-          cache-dependency-path: requirements-dev.txt
+      - *automatic_python
       - run: python -m pip install -r requirements-dev.txt
       - run: python scripts/validate_learning_os.py . --core
       - run: python -m pytest -p no:cacheprovider -p scripts.pytest_shard --shard-index=${{ matrix.shard }} --shard-count=4 -n auto --dist worksteal tests/

@@ -148,7 +148,8 @@ the semantic assertions, not byte-identical commit IDs, are the replay contract.
 
 ## Reproduce
 
-Use the README's Python 3.12/dependency setup and Git on PATH, from a Git checkout:
+Follow the [current Python and dependency setup](../../README.md#offline-validation-and-retained-evidence)
+and run these commands in the activated environment from a Git checkout with Git on PATH.
 
     python -m unittest tests.test_git_recovery -v
     python -m tests.git_recovery_fixture --output /path/to/new/external-directory

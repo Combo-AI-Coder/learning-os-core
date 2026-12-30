@@ -1,6 +1,7 @@
 # Local Learning OS quickstart
 
-Use Python 3.12 with PyYAML installed in the interpreter that runs the scripts.
+Use Python 3.14 with PyYAML installed. Check that `python --version` reports
+3.14 in the shell that runs the commands below.
 Local writes require Windows (`os.name == "nt"`). Choose an Instance directory
 separate from the Core checkout. An empty path is enough to start. To track the
 Instance with Git, run `git init $instance`.
@@ -200,7 +201,7 @@ assets or probe pointers alone do not invalidate a link.
 
 In Antigravity, Claude Desktop, or another client that accepts an `mcpServers`
 JSON configuration, add this entry with absolute paths. If the client cannot
-find Python on PATH, use the absolute path to the Python executable with PyYAML.
+find Python 3.14 on PATH, use the absolute path to the Python 3.14 executable with PyYAML.
 
 ```json
 {

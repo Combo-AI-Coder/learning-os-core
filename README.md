@@ -18,7 +18,7 @@ credentials. All test fixtures are synthetic.
 ## Local Learning OS
 
 Start in an empty Instance directory separate from this Core checkout (optionally
-run `git init` there to keep history). Using Python 3.12 with PyYAML installed,
+run `git init` there to keep history). Using Python 3.14 with PyYAML installed,
 run `scripts/los_cli.py` or attach `scripts/learning_os_mcp.py` as an MCP stdio
 server:
 
@@ -45,8 +45,9 @@ repository** and its full lowercase 40-character head SHA. Using PowerShell:
 gh workflow run validate.yml --ref main -f candidate_branch=BRANCH -f candidate_sha=FULL_COMMIT_SHA
 ```
 
-Every `windows-latest` shard verifies the checkout SHA before installing or
-running candidate code; a moved branch fails. GitHub attaches a
+Each Windows shard and the `validate` job select Python 3.14 before resolving
+the manual target and verify the checkout SHA before installing or running
+candidate code. A moved branch fails. GitHub attaches a
 `workflow_dispatch` run to `main`: verify the logged checkout SHA and results in
 all four `validate-windows-shard` jobs and the `validate` aggregator job. A
 manual run is neither a `push` check for `main` nor a `pull_request` check. It
@@ -59,12 +60,14 @@ or `--deployment` for split snapshots, and `--legacy` (read-only) only for an
 archived single-repository layout. For local learning files, use
 `scripts/los_cli.py validate`.
 
-Use Python 3.12 (the CI baseline) with Git on `PATH`. On Windows PowerShell,
-install `requirements-dev.txt` in an isolated virtual environment outside Core:
+Use Python 3.14 (the CI baseline) with Git on `PATH`. In Windows PowerShell,
+install `requirements-dev.txt` in an isolated virtual environment outside Core.
+If the Python launcher is unavailable, replace `py -3.14` with the path to
+your Python 3.14 executable.
 
 ```powershell
 $env:PYTHONUTF8 = '1'
-python -m venv ..\learning-os-core-venv
+py -3.14 -m venv ..\learning-os-core-venv
 $py = '..\learning-os-core-venv\Scripts\python.exe'
 & $py -m pip install -r requirements-dev.txt
 & $py scripts/validate_learning_os.py . --core
