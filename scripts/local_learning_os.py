@@ -8,8 +8,9 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from hashlib import sha256
 import json
+import ntpath
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import re
 import subprocess
 import tempfile
@@ -47,7 +48,7 @@ def _text(value, label):
 
 def _slug(value, label):
     if (not isinstance(value, str) or not re.fullmatch(SLUG_PATTERN, value)
-            or PureWindowsPath(value).is_reserved()):
+            or ntpath.isreserved(value)):
         raise ValueError(f"Invalid {label} slug: {value!r}")
     return value
 
@@ -398,7 +399,7 @@ class LocalLearningOS:
         if not path.is_relative_to(self.instance_root) or path == self.instance_root:
             raise ValueError(f"Path escapes Instance: {relative}")
         for part in path.relative_to(self.instance_root).parts:
-            if part == ".." or PureWindowsPath(part).is_reserved():
+            if part == ".." or ntpath.isreserved(part):
                 raise ValueError(f"Invalid Instance path: {relative}")
         resolved = path.resolve()
         if resolved != path or not resolved.is_relative_to(self.instance_root):
@@ -461,7 +462,7 @@ class LocalLearningOS:
             # A report can outlive the curriculum link which first introduced its domain.
             # Select by the whole scoped history, independently of the display window.
             for domain in sorted({domain for key in matches for domain in index[key].domains} - knowledge.keys()):
-                if re.fullmatch(SLUG_PATTERN, domain) and not PureWindowsPath(domain).is_reserved():
+                if re.fullmatch(SLUG_PATTERN, domain) and not ntpath.isreserved(domain):
                     document = self._read(f"learner/knowledge/{domain}.yaml", optional=True)
                     if document is not None:
                         knowledge[domain] = document

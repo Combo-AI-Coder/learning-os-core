@@ -12,6 +12,7 @@ import tempfile
 from threading import Barrier
 import unittest
 from unittest.mock import patch
+import warnings
 
 import yaml
 
@@ -582,6 +583,26 @@ class LocalLearningOSTest(unittest.TestCase):
                                                 confidence="medium", basis_summary="Synthetic",
                                                 challenge_evidence_refs=[reference])
         self.assertFalse((self.root / "learner" / "knowledge").exists())
+
+    def test_windows_reserved_names_in_slugs_paths_and_evidence_domains(self):
+        with warnings.catch_warnings(action="error", category=DeprecationWarning):
+            with self.assertRaisesRegex(ValueError, "slug"):
+                self.engine.init_topic("lpt1", "Title", "Purpose")
+            with self.assertRaisesRegex(ValueError, "Invalid Instance path"):
+                self.engine._path("learner/knowledge/AUX.yaml")
+            self.initialize()
+            key = self.engine.record_evidence(
+                "geometry", "triangles", summary="Compare figures", concept="similarity",
+            )["evidence_id"]
+            path = self.root / "evidence" / f"{key}.yaml"
+            record = yaml.safe_load(path.read_text(encoding="utf-8"))
+            record["targets"] = [dict(record["targets"][0], domain=name) for name in ("com1", "com10")]
+            path.write_text(yaml.safe_dump(record), encoding="utf-8")
+            with patch.object(self.engine, "_read", wraps=self.engine._read) as read:
+                self.engine.get_learning_context("geometry")
+            reads = [call.args[0] for call in read.call_args_list]
+            self.assertNotIn("learner/knowledge/com1.yaml", reads)
+            self.assertIn("learner/knowledge/com10.yaml", reads)
 
     def test_rejects_redirected_paths(self):
         self.root.mkdir()
