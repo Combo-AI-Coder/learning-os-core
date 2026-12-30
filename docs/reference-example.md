@@ -1,7 +1,7 @@
 # Offline synthetic reference example
 
 Run two existing examples and inspect why their persisted state leads to a
-particular continuation. You need Python 3.12, a Git client on `PATH` accepting
+particular continuation. You need Python 3.14, a Git client on `PATH` accepting
 `--no-lazy-fetch`, Windows PowerShell, and network access to obtain the public
 source and its declared dependencies.
 The example executions use local synthetic data, with no model calls, accounts,
@@ -62,7 +62,7 @@ try {
   if ($LASTEXITCODE -ne 0) { throw 'checkout failed' }
   if ((git rev-parse HEAD) -cne $Baseline) { throw 'HEAD mismatch' }
   if (git status --porcelain) { throw 'dirty checkout' }
-  python -m venv (Join-Path $Base 'venv')
+  py -3.14 -m venv (Join-Path $Base 'venv')
   if ($LASTEXITCODE -ne 0) { throw 'venv creation failed' }
   $Py = Join-Path $Base 'venv\Scripts\python.exe'
   & $Py -m pip install -r requirements-dev.txt
@@ -142,7 +142,7 @@ candidate.
 Separately obtain a clean checkout of that reviewed commit. Set
 `CANDIDATE_DIR` to its absolute path, `EXPECTED_CANDIDATE_SHA` and
 `EXPECTED_CANDIDATE_TREE` to the full commit/tree IDs from the reviewed PR or
-independently verified receipt, and `CANDIDATE_PY` to an absolute Python 3.12
+independently verified receipt, and `CANDIDATE_PY` to an absolute Python 3.14
 executable with that candidate's declared dependencies installed. Do not copy
 the baseline pin or derive expected IDs from whichever checkout happens to be
 current. Run in PowerShell:

@@ -15,7 +15,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 HEX40 = re.compile(r"@[0-9a-f]{40}\b")
 MANUAL_IF = "github.event_name == 'workflow_dispatch'"
-AUTO_CACHE = "${{ github.event_name != 'workflow_dispatch' && 'pip' || '' }}"
+AUTO_IF = "github.event_name != 'workflow_dispatch'"
 MANUAL_NAMES = ("Resolve manual validation target", "Verify manual checkout before running repository code")
 
 
@@ -70,7 +70,7 @@ def check_workflow(document):
         "shell": "pwsh",
         "run": "if ($env:SHARD_RESULT -cne 'success') { exit 1 }",
     }
-    if jobs["validate"]["steps"][4] != shard_gate:
+    if jobs["validate"]["steps"][5] != shard_gate:
         raise ValueError("Required validate must reject failed, missing, skipped or cancelled shards before candidate validation")
     if jobs["validate-windows"] != {
         "runs-on": "windows-latest",
@@ -104,36 +104,34 @@ def check_workflow(document):
         ):
             if required is not None and required not in runs:
                 raise ValueError(f"Job {name} must run {required}")
-        setup_python = next(
-            (step for step in steps if step.get("uses", "").startswith("actions/setup-python@")),
-            {},
-        )
-        setup_options = setup_python.get("with") or {}
-        if (
-            setup_options.get("cache") != AUTO_CACHE
-            or setup_options.get("cache-dependency-path") != "requirements-dev.txt"
-        ):
-            raise ValueError(f"Job {name} must cache requirements only for push and PR events")
-        if (len(steps) < 4 or steps[0].get("name") != MANUAL_NAMES[0]
-                or steps[0].get("id") != "manual_target"
-                or steps[0].get("env") != {"CANDIDATE_BRANCH": "${{ inputs.candidate_branch }}",
-                                           "CANDIDATE_SHA": "${{ inputs.candidate_sha }}"}
-                or not steps[1].get("uses", "").startswith("actions/checkout@")
-                or steps[1].get("with") != {"ref": "${{ steps.manual_target.outputs.ref }}",
+        setups = [i for i, step in enumerate(steps)
+                  if step.get("uses", "").startswith("actions/setup-python@")]
+        if setups != [0, 4]:
+            raise ValueError(f"Job {name} must select Python before manual checks or after automatic checkout")
+        manual, resolve, checkout, verify, automatic = steps[:5]
+        if (manual.get("with") != {"python-version": "3.14"}
+                or automatic.get("with") != {"python-version": "3.14", "cache": "pip",
+                                             "cache-dependency-path": "requirements-dev.txt"}):
+            raise ValueError(f"Job {name} must use Python 3.14 and cache only automatic runs")
+        if (resolve.get("name") != MANUAL_NAMES[0]
+                or resolve.get("id") != "manual_target"
+                or resolve.get("env") != {"CANDIDATE_BRANCH": "${{ inputs.candidate_branch }}",
+                                          "CANDIDATE_SHA": "${{ inputs.candidate_sha }}"}
+                or not checkout.get("uses", "").startswith("actions/checkout@")
+                or checkout.get("with") != {"ref": "${{ steps.manual_target.outputs.ref }}",
                                             "persist-credentials": "false"}
-                or steps[2].get("name") != MANUAL_NAMES[1]
-                or steps[2].get("env") != {"EXPECTED_SHA": "${{ steps.manual_target.outputs.sha }}"}
-                or steps[3] is not setup_python):
+                or verify.get("name") != MANUAL_NAMES[1]
+                or verify.get("env") != {"EXPECTED_SHA": "${{ steps.manual_target.outputs.sha }}"}):
             raise ValueError(f"Job {name} must resolve, checkout, and verify before any candidate code")
-        if any(steps[i].get("shell") != 'python -I "{0}"'
-               or steps[i].get("working-directory") != "${{ runner.temp }}"
-               or "${{" in steps[i].get("run", "")
-               for i in (0, 2)):
+        if any(step.get("shell") != 'python -I "{0}"'
+               or step.get("working-directory") != "${{ runner.temp }}"
+               or "${{" in step.get("run", "")
+               for step in (resolve, verify)):
             raise ValueError("Manual inputs must stay out of script source")
+        conditions = {0: MANUAL_IF, 1: MANUAL_IF, 3: MANUAL_IF, 4: AUTO_IF}
         for i, step in enumerate(steps):
-            expected_if = MANUAL_IF if i in (0, 2) else None
-            if step.get("if") != expected_if or step.get("continue-on-error", "false") != "false":
-                raise ValueError(f"Only the two manual input checks may be skipped in {name}")
+            if step.get("if") != conditions.get(i) or step.get("continue-on-error", "false") != "false":
+                raise ValueError(f"Unexpected step condition or allowed failure in {name}")
             uses = step.get("uses")
             if uses and not HEX40.search(uses):
                 raise ValueError(f"Action {uses} must be pinned to a full 40-hex commit SHA")
@@ -205,10 +203,33 @@ class CIWorkflowTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     check_workflow(candidate)
 
+    def test_rejects_default_python_wrong_version_or_manual_cache(self):
+        for job in ("validate", "validate-windows-shard"):
+            with self.subTest(job=job, setup="after target resolution"):
+                candidate = copy.deepcopy(self.workflow)
+                steps = candidate["jobs"][job]["steps"]
+                steps[0], steps[1] = steps[1], steps[0]
+                with self.assertRaises(ValueError):
+                    check_workflow(candidate)
+            for index, change in (
+                (0, {"if": AUTO_IF}),
+                (4, {"if": MANUAL_IF}),
+                (0, {"with": {"python-version": "3.x"}}),
+                (0, {"with": {"python-version": "3.14", "cache": "pip"}}),
+                (4, {"with": {"python-version": "3.x", "cache": "pip",
+                              "cache-dependency-path": "requirements-dev.txt"}}),
+            ):
+                with self.subTest(job=job, index=index, change=change):
+                    candidate = copy.deepcopy(self.workflow)
+                    steps = candidate["jobs"][job]["steps"]
+                    steps[index] = {**steps[index], **change}
+                    with self.assertRaises(ValueError):
+                        check_workflow(candidate)
+
     def test_manual_target_selection(self):
         steps = self.workflow["jobs"]["validate"]["steps"]
         windows = self.workflow["jobs"]["validate-windows-shard"]["steps"]
-        self.assertEqual([steps[0], steps[2]], [windows[0], windows[2]])
+        self.assertEqual(steps[:5], windows[:5])
         sha, base_sha = "a" * 40, "b" * 40
         for branch, expected, workflow_ref, output in (
             ("", "", "main", {"ref": "", "sha": base_sha}),
@@ -224,7 +245,7 @@ class CIWorkflowTests(unittest.TestCase):
                     env = {**os.environ, "GITHUB_OUTPUT": str(path), "GITHUB_SHA": base_sha,
                            "GITHUB_REF": "refs/heads/" + workflow_ref, "CANDIDATE_BRANCH": branch,
                            "CANDIDATE_SHA": expected}
-                    result = run_manual_step(steps[0], tmp, env)
+                    result = run_manual_step(steps[1], tmp, env)
                     if output is None:
                         self.assertNotEqual(result.returncode, 0)
                         self.assertFalse(path.exists())
@@ -234,7 +255,7 @@ class CIWorkflowTests(unittest.TestCase):
                                               path.read_text(encoding="utf-8").splitlines()), output)
 
     def test_manual_checkout_must_match_exact_revision(self):
-        verify = self.workflow["jobs"]["validate"]["steps"][2]
+        verify = self.workflow["jobs"]["validate"]["steps"][3]
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
             subprocess.run(["git", "-c", "user.name=Synthetic", "-c", "user.email=test@example.invalid",
@@ -292,7 +313,7 @@ class CIWorkflowTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_workflow(candidate)
         candidate = copy.deepcopy(self.workflow)
-        candidate["jobs"]["validate"]["steps"][4]["run"] = "true"
+        candidate["jobs"]["validate"]["steps"][5]["run"] = "true"
         with self.assertRaises(ValueError):
             check_workflow(candidate)
 
