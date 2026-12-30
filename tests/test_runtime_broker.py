@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -520,6 +521,71 @@ class BrokerProvider:
         self.instance_head = "6" * 40
 
 
+def _cleanup_deployed_core(tempdir):
+    # Windows can briefly retain the validator's working directory after exit.
+    for attempt in range(5):
+        try:
+            tempdir.cleanup()
+            break
+        except PermissionError as exc:
+            if (getattr(exc, "winerror", None) not in (5, 32)
+                    or exc.filename != tempdir.name or attempt == 4):
+                raise
+            time.sleep(0.05 * (attempt + 1))
+    if attempt:
+        # After the first failure cleanup() can rely on exists(), which also
+        # returns False for inaccessible paths. Confirm removal after a retry.
+        try:
+            Path(tempdir.name).lstat()
+        except FileNotFoundError:
+            return
+        raise AssertionError("Deployed Core fixture remains after cleanup")
+
+
+class DeployedCoreCleanupTests(unittest.TestCase):
+    def test_transient_root_contention_retries_and_removes_the_fixture(self):
+        tempdir = tempfile.TemporaryDirectory(prefix="synthetic-deployed-core-")
+        self.addCleanup(tempdir.cleanup)
+        errors = []
+        for code in (32, 5):
+            error = PermissionError("busy")
+            error.filename, error.winerror = tempdir.name, code
+            errors.append(error)
+        with (
+            mock.patch.object(tempdir, "cleanup", wraps=tempdir.cleanup, side_effect=[*errors, mock.DEFAULT]),
+            mock.patch.object(time, "sleep") as sleep,
+        ):
+            _cleanup_deployed_core(tempdir)
+        self.assertEqual(2, sleep.call_count)
+        self.assertFalse(Path(tempdir.name).exists())
+
+    def test_retry_must_actually_remove_the_fixture(self):
+        tempdir = tempfile.TemporaryDirectory(prefix="synthetic-deployed-core-")
+        self.addCleanup(tempdir.cleanup)
+        error = PermissionError("busy")
+        error.filename, error.winerror = tempdir.name, 32
+        with (
+            mock.patch.object(tempdir, "cleanup", side_effect=[error, None]),
+            mock.patch.object(time, "sleep"),
+            self.assertRaisesRegex(AssertionError, "fixture remains"),
+        ):
+            _cleanup_deployed_core(tempdir)
+
+    def test_other_paths_unrelated_errors_and_persistent_contention_still_fail(self):
+        for path, code, attempts in (("root/file", 5, 1), ("other", 32, 1), ("root", 87, 1), ("root", 32, 5)):
+            with self.subTest(path=path, code=code), mock.patch.object(time, "sleep") as sleep:
+                tempdir = mock.Mock()
+                tempdir.name = "root"
+                error = PermissionError("busy")
+                error.filename, error.winerror = path, code
+                tempdir.cleanup.side_effect = error
+                with self.assertRaises(PermissionError) as raised:
+                    _cleanup_deployed_core(tempdir)
+                self.assertIs(raised.exception, error)
+                self.assertEqual(attempts, tempdir.cleanup.call_count)
+                self.assertEqual(attempts - 1, sleep.call_count)
+
+
 class RuntimeSessionBrokerTests(unittest.TestCase):
     def setUp(self):
         rc = tempfile.TemporaryDirectory()
@@ -548,7 +614,7 @@ class RuntimeSessionBrokerTests(unittest.TestCase):
 
     def deployed_core_snapshot(self) -> Path:
         tempdir = tempfile.TemporaryDirectory(prefix="synthetic-deployed-core-")
-        self.addCleanup(tempdir.cleanup)
+        self.addCleanup(_cleanup_deployed_core, tempdir)
         root = Path(tempdir.name)
         (root / "config").mkdir(parents=True)
         (root / "scripts").mkdir(parents=True)
